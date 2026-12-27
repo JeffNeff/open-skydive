@@ -494,24 +494,39 @@ fn ease_in_out(t: f32) -> f32 {
 
 /// Parse `cmd+shift+t` style combos. The last key is the one pressed; the
 /// others are held.
-pub fn parse_combo(combo: &str) -> Result<Vec<Key>> {
+/// The names of the keys in `combo`, in lower case. The one place that says
+/// how a combo is split, so the guard reads it as it is pressed: "cmd-enter"
+/// is Cmd+Return to both.
+pub fn combo_parts(combo: &str) -> Vec<String> {
     let parts: Vec<String> = combo
         .split(['+', '-'])
         .map(|p| p.trim().to_lowercase())
         .filter(|p| !p.is_empty())
         .collect();
     // "cmd+-" / "ctrl++" style combos lose the key in the split above.
-    let parts = if parts.is_empty() || combo.ends_with("++") || combo.ends_with("+-") {
+    if parts.is_empty() || combo.ends_with("++") || combo.ends_with("+-") {
         let mut p = parts;
-        p.push(combo.chars().last().unwrap_or('+').to_string());
+        p.extend(combo.chars().last().map(String::from));
         p
     } else {
         parts
-    };
+    }
+}
+
+/// The keys `combo` presses: the last one is pressed while the others are
+/// held. Only modifiers can be held: "enter+a" would press Return as well,
+/// and the guard judges a combo by its last key.
+pub fn parse_combo(combo: &str) -> Result<Vec<Key>> {
+    let parts = combo_parts(combo);
     if parts.is_empty() {
         bail!("empty key combo");
     }
-    parts.iter().map(|p| name_to_key(p)).collect()
+    let keys = parts.iter().map(|p| name_to_key(p)).collect::<Result<Vec<Key>>>()?;
+    let held = &keys[..keys.len() - 1];
+    if held.iter().any(|k| !matches!(k, Key::Meta | Key::Control | Key::Alt | Key::Shift)) {
+        bail!("cannot press {combo:?}: only cmd, ctrl, alt and shift can be held with another key");
+    }
+    Ok(keys)
 }
 
 /// enigo turns `Key::Unicode` into a key code by asking the keyboard layout
@@ -586,7 +601,7 @@ fn name_to_key(name: &str) -> Result<Key> {
         "enter" | "return" => Key::Return,
         "esc" | "escape" => Key::Escape,
         "tab" => Key::Tab,
-        "space" | "spacebar" => Key::Space,
+        "space" | "spacebar" | " " => Key::Space,
         "backspace" => Key::Backspace,
         "delete" | "del" | "forwarddelete" => Key::Delete,
         "up" | "uparrow" | "arrowup" => Key::UpArrow,
@@ -612,7 +627,7 @@ fn name_to_key(name: &str) -> Result<Key> {
         "f12" => Key::F12,
         "plus" => Key::Unicode('+'),
         "minus" => Key::Unicode('-'),
-        s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap_or(' ')),
+        s if s.chars().count() == 1 && !s.contains(char::is_control) => Key::Unicode(s.chars().next().unwrap_or(' ')),
         other => bail!("unknown key {other:?}"),
     };
     Ok(k)
@@ -644,6 +659,14 @@ mod tests {
         assert_eq!(ansi_keycode('é'), None);
         assert_eq!(parse_combo("cmd+plus").unwrap(), vec![Key::Meta, Key::Unicode('+')]);
         assert!(parse_combo("cmd+nonsense").is_err());
+        assert_eq!(parse_combo("cmd-enter").unwrap(), vec![Key::Meta, Key::Return]);
+        assert_eq!(parse_combo("cmd++").unwrap(), vec![Key::Meta, Key::Unicode('+')]);
+        assert_eq!(parse_combo("cmd+-").unwrap(), vec![Key::Meta, Key::Unicode('-')]);
+        assert_eq!(parse_combo(" ").unwrap(), vec![Key::Space]);
+        // Only a modifier is held, and a control character is no key.
+        for combo in ["enter+a", "space+tab", "cmd+enter+shift", "\n", "\r", ""] {
+            assert!(parse_combo(combo).is_err(), "{combo:?}");
+        }
     }
 
     #[test]

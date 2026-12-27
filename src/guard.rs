@@ -139,6 +139,33 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Words that are in any English sentence, so sharing one says nothing.
+const COMMON_WORDS: &[&str] = &[
+    "the", "and", "for", "you", "your", "are", "was", "that", "this", "these", "those", "there", "then", "than", "them",
+    "they", "with", "from", "have", "has", "had", "not", "but", "can", "could", "would", "should", "will", "please",
+    "what", "when", "where", "which", "who", "how", "why", "its", "just", "now", "all", "any", "some", "into",
+    "out", "about", "here", "our", "let", "also", "did", "does", "been", "being", "were",
+];
+
+/// Whether `typed` holds a word of what the user `said`, or has no word to
+/// go by. A word is three letters or more and not a common one, and two words that share their
+/// first four letters are taken for the same ("tests" and "testing"). So
+/// "hello" typed after "run the tests" holds none of it, and "ls -la" has
+/// no word to go by.
+pub fn said_some_of(typed: &str, said: &str) -> bool {
+    let words = |text: &str| -> Vec<Vec<char>> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !COMMON_WORDS.contains(w))
+            .map(|w| w.chars().collect::<Vec<char>>())
+            .filter(|w| w.len() >= 3)
+            .collect()
+    };
+    let same = |a: &[char], b: &[char]| a == b || (a.len() >= 4 && b.len() >= 4 && a[..4] == b[..4]);
+    let (typed, said) = (words(typed), words(said));
+    typed.is_empty() || typed.iter().any(|t| said.iter().any(|s| same(t, s)))
+}
+
 /// Whether clicking something named `target` posts what the agent just
 /// typed ("Reply", "Comment", "Share").
 pub fn submits_typed(target: &str) -> bool {
@@ -179,16 +206,17 @@ pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Opti
     let (mods, key) = n.rsplit_once('+').map(|(m, k)| (m.to_string(), k.to_string())).unwrap_or((String::new(), n.clone()));
     let enter = matches!(key.as_str(), "enter" | "return" | "kp_enter");
     let place = if label.trim().is_empty() { "the text box".to_string() } else { format!("\u{201c}{}\u{201d}", label.trim()) };
-    if (enter || key == "space") && mods.is_empty() && !text_entry(role) && risky_click(label) {
+    if (enter || key == "space") && !text_entry(role) && risky_click(label) {
         return Some(format!("Press \u{201c}{}\u{201d}", label.trim()));
     }
     if !enter {
         return None;
     }
+    let held = |m: &str| mods.split('+').any(|x| x == m);
     match mods.as_str() {
         "" if return_sends(role, label, app) => Some(format!("Press Return to send what is in {place}")),
-        "cmd" | "ctrl" if text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) => {
-            Some(format!("Press {} to send what is in {place}", if mods == "cmd" { "\u{2318}Return" } else { "Ctrl+Return" }))
+        _ if (held("cmd") || held("ctrl")) && text_entry(role) && role != "AXSearchField" && !words(label).iter().any(|x| LOOKUP_FIELD_WORDS.contains(&x.as_str())) => {
+            Some(format!("Press {} to send what is in {place}", if held("cmd") { "\u{2318}Return" } else { "Ctrl+Return" }))
         }
         _ => None,
     }
@@ -209,19 +237,26 @@ pub fn risky_click(target: &str) -> bool {
     RISKY_CLICK_PHRASES.iter().any(|p| joined.contains(&format!(" {p} ")))
 }
 
+/// `c` in one spelling: modifiers sorted and named once, then the key. It is
+/// split and read as [`crate::control::parse_combo`] does when it is
+/// pressed, so no other spelling ("cmd-enter", "win+return") gets past a
+/// check that names "cmd+enter".
 pub(crate) fn normalise_combo(c: &str) -> String {
-    let mut parts: Vec<String> = c
-        .to_lowercase()
-        .split('+')
-        .map(|p| match p.trim() {
-            "command" | "meta" | "super" => "cmd".to_string(),
+    let mut parts: Vec<String> = crate::control::combo_parts(c)
+        .into_iter()
+        .map(|p| match p.as_str() {
+            "command" | "meta" | "super" | "win" | "windows" => "cmd".to_string(),
             "option" | "opt" => "alt".to_string(),
             "control" => "ctrl".to_string(),
-            other => other.to_string(),
+            "return" => "enter".to_string(),
+            "spacebar" | " " => "space".to_string(),
+            "del" | "forwarddelete" => "delete".to_string(),
+            _ => p,
         })
         .collect();
     let key = parts.pop().unwrap_or_default();
     parts.sort();
+    parts.dedup();
     parts.push(key);
     parts.join("+")
 }
@@ -489,6 +524,38 @@ mod tests {
     fn blocks_disk_wipes() {
         let v = check(&planned(Action::Type { text: "sudo rm -rf / --no-preserve-root".into() }, false));
         assert!(matches!(v, Verdict::Block(_)));
+    }
+
+    /// Every spelling here presses the same keys (`control::parse_combo`), so
+    /// each has to meet the same check.
+    #[test]
+    fn a_key_is_judged_by_what_it_presses_not_by_its_spelling() {
+        for combo in ["cmd+enter", "cmd-enter", "win+enter", "windows-return", "Meta - Return", "control-return", "cmd+cmd+enter", "cmd+shift+enter"] {
+            assert!(crate::control::parse_combo(combo).is_ok(), "{combo:?} is pressed");
+            assert!(send_key(combo, "AXTextArea", "Message Body", None).is_some(), "{combo:?} in a mail");
+        }
+        for combo in ["enter", "return", "space", "spacebar", " ", "shift-enter"] {
+            assert!(send_key(combo, "AXButton", "Send", None).is_some(), "{combo:?} on a button");
+        }
+        for combo in ["cmd-shift-backspace", "win+shift+backspace", "shift-del", "shift+forwarddelete", "cmd-opt-backspace"] {
+            assert!(matches!(check(&planned(Action::Key { combo: combo.into() }, false)), Verdict::Review(_)), "{combo:?}");
+        }
+        assert!(terminal_runs(&Action::Key { combo: "ctrl-m".into() }));
+        assert_eq!(terminal_stops(&Action::Key { combo: "ctrl-c".into() }), terminal_stops(&Action::Key { combo: "ctrl+c".into() }));
+        // Ordinary keys stay free.
+        assert!(send_key("cmd-c", "AXTextArea", "Message Body", None).is_none());
+        assert_eq!(check(&planned(Action::Key { combo: "cmd-n".into() }, false)), Verdict::Allow);
+    }
+
+    #[test]
+    fn typed_text_is_held_against_what_was_said() {
+        assert!(said_some_of("cargo test", "can you run the tests again"));
+        assert!(said_some_of("Testleri tekrar \u{e7}al\u{131}\u{15f}t\u{131}r.", "testler ge\u{e7}ti mi"));
+        assert!(!said_some_of("selam", "open the terminal"));
+        assert!(!said_some_of("Please fix the failing build.", "open the terminal and wait"));
+        assert!(!said_some_of("hello there", ""));
+        // Nothing to go by: short commands and marks go through.
+        assert!(said_some_of("ls -la", "show me the files") && said_some_of("\n", "") && said_some_of("y", "yes"));
     }
 
     #[test]

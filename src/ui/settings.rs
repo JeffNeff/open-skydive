@@ -615,6 +615,11 @@ impl SettingsPage {
                     ],
                 );
             });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.confirm_unsaid, "In a live call, ask before typing into a terminal what I didn't say").on_hover_text(
+                    "Text that shares no word with what you said waits for your OK. Useful when a coding agent runs in the terminal.",
+                );
+            });
             row(ui, pal, "Max steps per task", |ui| {
                 ui.add(egui::DragValue::new(&mut b.max_turns).range(1..=2000));
             });

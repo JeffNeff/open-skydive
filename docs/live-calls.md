@@ -12,6 +12,10 @@ choice are in [benchmarks.md](benchmarks.md).
 - [Checked clicks](#checked-clicks)
 - [The aim check](#the-aim-check)
 - [Not repeating itself](#not-repeating-itself)
+- [When a call drops](#when-a-call-drops)
+- [Hearing two languages and the terms of your trade](#hearing-two-languages-and-the-terms-of-your-trade)
+- [Long calls: keeping the screen in view](#long-calls-keeping-the-screen-in-view)
+- [Reading small text](reading-the-screen.md)
 - [When it is stuck: the advisor](#when-it-is-stuck-the-advisor)
 - [Learning from its mistakes](#learning-from-its-mistakes)
 - [What to expect](#what-to-expect)
@@ -44,7 +48,9 @@ headphones make interrupting instant.
 A connection that drops is opened again at once, a few times within about
 four seconds. A line that only goes quiet, because the network went away,
 is noticed too: the app pings the provider every five seconds, and when
-nothing has come back for fifteen it treats the connection as dropped. If that fails the call ends, the microphone goes off, and a
+nothing has come back for fifteen it treats the connection as dropped.
+
+If opening it again fails, the call ends, the microphone goes off, and a
 click on it calls again.
 
 Someone who works by voice has no hand on the mouse for that click.

@@ -296,7 +296,7 @@ impl Tree for Mac {
         let name = cfstr("AXPress");
         match unsafe { AXUIElementPerformAction(n.0, name.0) } {
             0 => Ok(()),
-            _ => Err("the press was refused"),
+            _ => Err(super::REFUSED),
         }
     }
 

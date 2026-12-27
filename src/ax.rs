@@ -6,6 +6,10 @@
 //! The matching logic is plain Rust and tested everywhere; the lookups are
 //! macOS only and return nothing elsewhere.
 
+/// What [`press`] answers when the element was there and the app gave an
+/// error for its press action. The press may have worked all the same.
+pub const REFUSED: &str = "the press was refused";
+
 /// One element of another app's interface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Element {

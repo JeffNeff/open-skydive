@@ -214,6 +214,11 @@ impl Repeats {
         if self.intents.iter().any(|(k, _)| *k == key) {
             return false;
         }
+        // Another app is opened: going back to the one before it is a step
+        // of its own (Notes, Calculator, Notes), not the same open again.
+        if key.starts_with("app ") {
+            self.intents.retain(|(k, _)| !k.starts_with("app "));
+        }
         self.intents.push((key, now));
         true
     }
@@ -1636,6 +1641,30 @@ impl Agent {
         }
     }
 
+    /// Text nobody said, about to be typed into a terminal in a live call
+    /// (`behavior.confirm_unsaid`, off by default). Where a coding agent runs
+    /// in that terminal, typed text is an instruction to it. Text that holds
+    /// no word of what the user said in the last minutes waits for an OK.
+    ///
+    /// With the terminal guard on "confirm" this adds nothing: the whole
+    /// line is shown before Enter runs it.
+    fn unsaid_verdict(&self, planned: &tools::Planned) -> Verdict {
+        let Action::Type { text } = &planned.action else { return Verdict::Allow };
+        if !self.shared.config.read().behavior.confirm_unsaid
+            || !self.shared.live.load(Ordering::SeqCst)
+            || self.terminal_guard() == crate::config::TerminalGuard::Confirm
+        {
+            return Verdict::Allow;
+        }
+        let Some(app) = self.terminal_app() else { return Verdict::Allow };
+        let said = format!("{} {}", self.shared.request.lock(), crate::realtime::heard_lately());
+        if guard::said_some_of(text, &said) {
+            return Verdict::Allow;
+        }
+        log::info!("guard: text nobody said, for {app}: confirm first");
+        Verdict::Confirm(format!("Type into {app} what you did not say: \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 80)))
+    }
+
     /// The terminal this action would type into: the focused app when it
     /// is a terminal — or, where the desktop can't be asked (GNOME, KDE,
     /// ...), the terminal the agent opened itself (`track_terminal`).
@@ -1836,6 +1865,9 @@ impl Agent {
     }
 
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
+        if call.args.get(crate::llm::BROKEN_ARGS).is_some() {
+            return (BROKEN_CALL.into(), After::Continue);
+        }
         if let Some(r) = self.execute_extension(call) {
             return r;
         }
@@ -1851,7 +1883,10 @@ impl Agent {
         self.confirmed = false;
         let verdict = match guard::check(&planned) {
             Verdict::Allow => match self.field_verdict(&planned) {
-                Verdict::Allow => self.typed_verdict(&planned),
+                Verdict::Allow => match self.typed_verdict(&planned) {
+                    Verdict::Allow => self.unsaid_verdict(&planned),
+                    v => v,
+                },
                 v => v,
             },
             v => v,
@@ -2146,7 +2181,18 @@ impl Agent {
                         && self.shared.config.read().behavior.background_clicks
                     {
                         let t = Instant::now();
-                        match ax::press(e) {
+                        let mut pressed = ax::press(e);
+                        if pressed == Err(ax::REFUSED) {
+                            // A "Cancel" that closes its own panel can give an
+                            // error although it worked. A pointer click after
+                            // it would land on the window behind.
+                            std::thread::sleep(PANEL_CLOSES);
+                            if !ax::on_top(e) {
+                                log::info!("click: the press of {} gave an error, but it is gone: it worked", e.describe());
+                                pressed = Ok(());
+                            }
+                        }
+                        match pressed {
                             Ok(()) => {
                                 log::info!(
                                     "click: pressed {} through Accessibility in {} ms, pointer not moved",
@@ -2792,6 +2838,12 @@ fn track_terminal(current: Option<String>, action: &Action, ok: bool) -> Option<
         _ => current,
     }
 }
+
+/// What the model gets for a call whose arguments were not valid JSON.
+const BROKEN_CALL: &str = "error: not run: the arguments of this call were not valid JSON. Send the whole call again.";
+
+/// How long a panel gets to close after a press that gave an error.
+const PANEL_CLOSES: Duration = Duration::from_millis(300);
 
 /// Added to the instructions in guide mode.
 const GUIDE_PROMPT: &str = "\n\nGUIDE MODE is on: the user does every step themselves. Plan the \
@@ -3440,6 +3492,12 @@ mod repeat_tests {
         assert!(r.quick(&url("https://www.youtube.com/"), t));
         assert!(!r.quick(&url("youtube.com"), t + Duration::from_secs(1)));
         assert!(r.quick(&url("https://mail.google.com"), t + Duration::from_secs(1)));
+        // Going back to an app after another one is no repeat.
+        let app = |n: &str| Action::OpenApp { name: n.into() };
+        assert!(r.quick(&app("Notes"), t));
+        assert!(!r.quick(&app("Notes"), t + Duration::from_secs(1)));
+        assert!(r.quick(&app("Calculator"), t + Duration::from_secs(2)));
+        assert!(r.quick(&app("Notes"), t + Duration::from_secs(3)));
         // Typing and clicking are never "the same thing again".
         assert!(r.quick(&Action::Type { text: "a".into() }, t));
         assert!(r.quick(&Action::Type { text: "a".into() }, t));

@@ -369,6 +369,24 @@ const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(100) } else {
 /// ping, the connection counts as dropped and is opened again.
 const QUIET_LIMIT: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(15) };
 
+/// What the user was last heard to say in a live call, for the check of
+/// typed text nobody said ([`crate::guard::said_some_of`]). In memory only.
+static HEARD: parking_lot::Mutex<Vec<(Instant, String)>> = parking_lot::Mutex::new(Vec::new());
+/// How far back a sentence still counts.
+const HEARD_FOR: Duration = Duration::from_secs(120);
+
+fn note_heard(text: &str) {
+    let mut heard = HEARD.lock();
+    heard.retain(|(at, _)| at.elapsed() < HEARD_FOR);
+    heard.push((Instant::now(), text.trim().to_string()));
+}
+
+/// The user's sentences of the last two minutes, joined.
+pub fn heard_lately() -> String {
+    let heard = HEARD.lock();
+    heard.iter().filter(|(at, _)| at.elapsed() < HEARD_FOR).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 /// Unchanged screens aren't sent again. Each frame costs the model a few
 /// hundred tokens of context, so an idle screen sent every second fills the
 /// window within minutes and pushes the user's request out of it. One still
@@ -685,6 +703,9 @@ impl Session {
         for ev in self.proto.decode(&text) {
             match ev {
                 Event::Out(o) => {
+                    if let Output::UserTranscript { text, done: true } = &o {
+                        note_heard(text);
+                    }
                     if self.out.send(o).is_err() {
                         // Nobody is listening any more.
                         let _ = self.ws.close(None);

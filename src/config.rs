@@ -419,6 +419,9 @@ pub struct BehaviorConfig {
     /// Enter): wait for an OK showing the command, pause with a countdown,
     /// or don't check. Off by default; works on macOS too.
     pub terminal_guard: TerminalGuard,
+    /// In a live call, wait for an OK before typing text into a terminal
+    /// that holds no word of what you said. Off by default.
+    pub confirm_unsaid: bool,
     pub max_turns: u32,
     /// Opens the bar, or stops a running session.
     pub hotkey: String,
@@ -454,6 +457,7 @@ impl Default for BehaviorConfig {
             review_seconds: 3.0,
             confirm_sends: true,
             terminal_guard: TerminalGuard::Off,
+            confirm_unsaid: false,
             max_turns: 200,
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,
