@@ -1409,8 +1409,6 @@ fn setup(
     let active_skills = crate::skills::active(&cfg.skills);
     system.push_str(&super::extensions_prompt(&active_skills, false));
     system.push_str(&crate::lessons::prompt());
-    // In a call names arrive by ear: say what the apps here are called.
-    system.push_str(&crate::apps::apps_prompt());
     let mut specs = crate::tools::specs();
     specs.extend(super::extension_specs(&active_skills));
     specs.push(find_spec());
@@ -1692,6 +1690,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn blind_steps_and_repeated_done_are_held() {
         use super::batch_gate;
         // Compose opened a new window: the typing planned with it waits.

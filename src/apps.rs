@@ -41,7 +41,7 @@ pub fn pick_app(names: &[String], wanted: &str) -> Option<String> {
 /// same: "x" and "ks", "c", "ck", "q" and "k", "w" and "v", "ph" and "f",
 /// "y" and "i". Doubled letters count once.
 fn sound(name: &str) -> String {
-    let lower = crate::text::lower(name.trim().trim_end_matches(".app"));
+    let lower = name.trim().trim_end_matches(".app").to_lowercase();
     let stem = match lower.rsplit_once(['\'', '\u{2019}']) {
         Some((stem, ending)) if !stem.is_empty() && (1..=4).contains(&ending.chars().count()) && ending.chars().all(char::is_alphabetic) => stem,
         _ => lower.as_str(),
@@ -119,44 +119,6 @@ pub fn near_names(names: &[String], wanted: &str, count: usize) -> Vec<String> {
 /// part ([`pick_app`]), else the one it sounds like ([`closest_app`]).
 pub fn resolve(names: &[String], said: &str) -> Option<String> {
     pick_app(names, said).or_else(|| closest_app(names, said))
-}
-
-/// The prompt section that names the apps on this computer, so the model
-/// does not have to guess what an app is called. `running` first (front
-/// first), then `installed`, each once, at most `cap` names.
-pub fn apps_prompt_from(running: &[String], installed: &[String], cap: usize) -> String {
-    let mut names: Vec<&String> = Vec::new();
-    for n in running.iter().chain(installed) {
-        if names.len() == cap {
-            break;
-        }
-        if NOT_TARGETS.iter().any(|t| same_app(n, t)) || names.iter().any(|m| m.eq_ignore_ascii_case(n)) {
-            continue;
-        }
-        names.push(n);
-    }
-    if names.is_empty() {
-        return String::new();
-    }
-    let list = names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
-    format!(
-        "\n\nApps on this computer, the open ones first: {list}. For open_app use one of these names \
-         exactly. A name the user says may reach you garbled, or with a case ending added to it: pick \
-         the app it sounds like."
-    )
-}
-
-/// How many app names the prompt carries at most. A Mac with 80 apps of
-/// its own has about 145 with the system's.
-const PROMPT_APPS: usize = 200;
-
-/// [`apps_prompt_from`] for this computer: the open apps, then the user's
-/// own, then the system's. One alphabetical list would lose the end of
-/// the alphabet to the cap.
-pub fn apps_prompt() -> String {
-    let mut known = app_names(&user_app_dirs());
-    known.extend(app_names(&system_app_dirs()));
-    apps_prompt_from(&visible(), &known, PROMPT_APPS)
 }
 
 /// Where the user's own apps are.
@@ -625,23 +587,6 @@ mod tests {
         let near = near_names(&names, "Regi", 3);
         assert_eq!(near.len(), 3);
         assert_eq!(near[0], "Rex");
-    }
-
-    #[test]
-    fn the_prompt_lists_running_apps_first_and_each_app_once() {
-        let running: Vec<String> = ["Rex", "Google Chrome", "Open Skydive", "Dock"].iter().map(|s| s.to_string()).collect();
-        let p = apps_prompt_from(&running, &some_apps(), 50);
-        assert!(p.contains("open_app"), "says what the names are for: {p}");
-        let at = |n: &str| p.find(n).unwrap_or_else(|| panic!("{n} missing in {p}"));
-        assert!(at("Rex") < at("Arc"), "running apps come first");
-        assert!(at("Google Chrome") < at("Calculator"));
-        assert_eq!(p.matches("Rex").count(), 1, "listed once");
-        assert!(!p.contains("Open Skydive") && !p.contains("Dock"), "not ourselves or the system");
-        // A cap keeps the prompt short.
-        let short = apps_prompt_from(&running, &some_apps(), 3);
-        assert!(short.contains("Rex") && short.contains("Google Chrome") && !short.contains("Xcode"), "{short}");
-        // Nothing known: no section at all.
-        assert_eq!(apps_prompt_from(&[], &[], 50), "");
     }
 
     #[test]
