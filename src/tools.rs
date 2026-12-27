@@ -326,8 +326,11 @@ fn string(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|s| s.as_str()).map(str::to_string)
 }
 
+/// A required text. Some models hand a number over as a number
+/// (`{"text": 95}`): its digits are the text.
 fn req_str(v: &Value, k: &str) -> Result<String> {
-    string(v, k).ok_or_else(|| anyhow!("missing string '{k}'"))
+    let number = || v.get(k).filter(|n| n.is_number()).map(|n| n.to_string());
+    string(v, k).or_else(number).ok_or_else(|| anyhow!("missing string '{k}'"))
 }
 
 /// The text to type. The tool says "use \n for Enter", and a model
@@ -459,6 +462,8 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             clicks: match name.as_str() {
                 "double_click" => 2,
                 "triple_click" => 3,
+                // Not in the tool's description, but models write it.
+                _ if a.get("double_click").is_some_and(|v| v == true || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))) => 2,
                 _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
             },
             target,
@@ -603,6 +608,18 @@ mod tests {
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn a_double_click_flag_and_a_number_as_text_are_understood() {
+        for flag in [json!(true), json!("True")] {
+            let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": flag}))).unwrap();
+            assert!(matches!(p.action, Action::Click { clicks: 2, .. }), "{flag}");
+        }
+        let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": false}))).unwrap();
+        assert!(matches!(p.action, Action::Click { clicks: 1, .. }));
+        assert_eq!(parse(&call("type_text", json!({"text": 95}))).unwrap().action, Action::Type { text: "95".into() });
+        assert!(parse(&call("type_text", json!({"text": null}))).is_err());
     }
 
     #[test]
