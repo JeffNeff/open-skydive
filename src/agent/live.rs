@@ -1569,7 +1569,10 @@ fn setup(
     specs.extend(super::extension_specs(&active_skills));
     specs.push(find_spec());
     specs.push(point_spec());
-    specs.push(read_screen_spec());
+    // Windows' accessibility tree is not read yet: there it could only fail.
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        specs.push(read_screen_spec());
+    }
     if crate::advisor::model_config(cfg).is_some() {
         system.push_str(THINK_PROMPT);
         specs.push(crate::llm::ToolSpec {

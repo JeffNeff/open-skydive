@@ -717,6 +717,10 @@ pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn window_text(_: usize) -> (String, bool) {
+    (String::new(), false)
+}
 
 
 #[cfg(test)]

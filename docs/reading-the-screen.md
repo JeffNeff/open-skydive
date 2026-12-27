@@ -37,6 +37,9 @@ Measured on real windows in front, a few times each: a browser gave about
 5000 characters in 60 lines, a chat app about 4500 in 60 lines, each in a
 quarter of a second.
 
+The tool is there on macOS and Linux. On Windows the accessibility tree is
+not read yet, so the model is not offered it.
+
 Some windows do not offer their text: a canvas, a game, some drawing apps.
 The model is told so and reads the frame.
 
