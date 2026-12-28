@@ -180,14 +180,7 @@ fn finish_call(p: &mut PartialCall, idx: u64) -> Option<ToolCall> {
         return None;
     }
     p.emitted = true;
-    let args = if p.args.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&p.args).unwrap_or_else(|e| {
-            log::warn!("bad tool arguments ({e}): {}", p.args);
-            json!({})
-        })
-    };
+    let args = super::call_args(&p.args);
     Some(ToolCall {
         id: if p.id.is_empty() { format!("call_{idx}") } else { p.id.clone() },
         name: p.name.clone(),
@@ -367,6 +360,18 @@ impl ChatModel for OpenAiCompatible {
 
 #[cfg(test)]
 mod tests {
+    /// Cut-off arguments used to become `{}`, and `done` ran with them.
+    #[test]
+    fn broken_arguments_are_marked_not_dropped() {
+        let args = |a: &str| {
+            let mut p = super::PartialCall { name: "done".into(), args: a.into(), ..Default::default() };
+            super::finish_call(&mut p, 0).unwrap().args
+        };
+        assert!(args(r#"{"summary": "all"#).get(crate::llm::BROKEN_ARGS).is_some());
+        assert_eq!(args(r#"{"summary": "all"}"#), serde_json::json!({"summary": "all"}));
+        assert_eq!(args(" "), serde_json::json!({}));
+    }
+
     use super::*;
     use crate::config::ToolProtocol;
     use crate::llm::ToolSpec;

@@ -249,11 +249,7 @@ impl ChatModel for Anthropic {
                     let idx = v["index"].as_u64().unwrap_or(0);
                     if let Some(b) = blocks.remove(&idx)
                         && b.kind == "tool_use" {
-                            let args = if b.json.trim().is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str(&b.json).unwrap_or(json!({}))
-                            };
+                            let args = super::call_args(&b.json);
                             let call = ToolCall { id: b.id, name: b.name, args };
                             turn.calls.push(call.clone());
                             if on_event(StreamEvent::Call(call)) == Flow::Abort {

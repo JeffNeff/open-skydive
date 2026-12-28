@@ -12,6 +12,10 @@ choice are in [benchmarks.md](benchmarks.md).
 - [Checked clicks](#checked-clicks)
 - [The aim check](#the-aim-check)
 - [Not repeating itself](#not-repeating-itself)
+- [When a call drops](#when-a-call-drops)
+- [Hearing two languages and the terms of your trade](#hearing-two-languages-and-the-terms-of-your-trade)
+- [Long calls: keeping the screen in view](#long-calls-keeping-the-screen-in-view)
+- [Reading small text](reading-the-screen.md)
 - [When it is stuck: the advisor](#when-it-is-stuck-the-advisor)
 - [Learning from its mistakes](#learning-from-its-mistakes)
 - [What to expect](#what-to-expect)
@@ -38,6 +42,84 @@ vision = true
 
 Click the mic, or start with `--listen`. Talk over it at any time;
 headphones make interrupting instant.
+
+## When a call drops
+
+A connection that drops is opened again at once, a few times within about
+four seconds. A line that only goes quiet, because the network went away,
+is noticed too: the app pings the provider every five seconds, and when
+nothing has come back for fifteen it treats the connection as dropped.
+
+If opening it again fails, the call ends, the microphone goes off, and a
+click on it calls again.
+
+Someone who works by voice has no hand on the mouse for that click.
+`redial` makes the app call again by itself:
+
+```toml
+[realtime]
+redial = 5
+```
+
+It waits 5 seconds before the first try, then 15, then 30, then a minute
+before each further one. A call that lasted two minutes before it dropped
+starts the count anew. The new call does not know what was said in the
+old one.
+
+The app does not call again when that cannot help: a missing permission,
+no screen to show, a key the provider refuses, a model it does not have.
+While it waits, Stop or turning the microphone off ends the waiting. What
+you say during the wait is not heard by anyone.
+
+## Hearing two languages and the terms of your trade
+
+The app acts on a written record of what you say: a spoken "send", a "yes"
+to a question, each sentence of a dictated message. If you speak one
+language with terms of another in it, tell the call so, and give it the
+words it should get right (Gemini only):
+
+```toml
+[realtime]
+hear_languages = ["tr-TR", "en-US"]
+vocabulary = ["commit", "rebase", "merge conflict", "pull request", "cache", "endpoint", "Claude Code", "session"]
+```
+
+`hear_languages` are the languages you speak. Without it the provider
+detects the language. `vocabulary` takes names and terms; up to a hundred
+work best, and no more than a thousand are passed on.
+
+Put the names of the apps you open by voice into `vocabulary` too. A name
+that is not in the list can come out as a word that is. Five short
+commands that open an app ("Slack'i aç", "Ghostty'yi aç"), each said
+several times:
+
+| Settings | The right app was asked for |
+|---|---|
+| none | 6 of 10: "Slack'i aç" was written down as "sulle chiavi", "Rex'i aç" as "Brave'i aç" |
+| the two languages and a list of terms without "Ghostty" | 9 of 10: "Ghostty'yi aç" was once written down as "Claude Code'u aç" |
+| the same list with the apps' names in it | 10 of 10 |
+
+`hear_app_names = true` adds the names of the installed apps for you, the
+open ones first, until the list has a hundred words. With the apps' names
+added this way the five commands were right in every run, 25 of 25. The longer list may cost a little in long
+sentences: in the ten sentences below, one lost two words more often with
+it. The runs are too few to be sure, so a short list of your own is the
+safer choice.
+
+Measured with ten Turkish sentences that hold English terms, each played
+twice to a live call with and without these two settings:
+
+| What was said | Heard without | Heard with |
+|---|---|---|
+| "merge conflict'leri çöz" | "Merge konfliktleri çöz" | "Merge conflict'leri çöz" |
+| "endpoint'e rate limit ekle" | "Endpoint rate limit ekle" | "Endpoint'e rate limit ekle" |
+| "pull request aç ve reviewer olarak beni ekle" | "Pull request'e reviewer olarak beni ekle" | as said |
+| "Claude Code session'ına şunu yaz" | "Claude Code oturumuna şunu yaz" | as said |
+
+Without the settings about four sentences in ten came out changed. With
+them all ten were right in both runs. The sentences were
+spoken by the system voice, with the terms spelled the way a Turkish
+speaker says them.
 
 ## What the model can do
 
@@ -273,6 +355,7 @@ alone, the model carries on without knowing what it was asked to do.
 - **The request comes back after a trim.** When the context shrinks by a
   quarter or more, the oldest turns were dropped. The next tool result then
   carries a reminder: your request and the last four steps.
+- **The picture of the screen comes back too.** See the next section.
 - **A reset doesn't lose the task.** If the connection has to start a fresh
   session in the middle of a request, the new session is told the request and
   the steps already done, and carries on. It doesn't ask you to repeat it.
@@ -281,6 +364,43 @@ alone, the model carries on without knowing what it was asked to do.
     every 10k;
   - `gemini: context full, oldest turns dropped (…)` when old turns are cut;
   - `realtime: sent N screen frames, held back M unchanged ones` at the end.
+
+## Long calls: keeping the screen in view
+
+The model sees the screen only in the pictures it was sent. On a screen that
+does not change, the only picture is an old one, and it goes when the server
+drops the oldest turns. The server does not take a picture that looks like
+the one before it, also when that one is gone from the context. So the frame
+that goes out every 10 seconds does not bring the screen back.
+
+What a call did after its only picture was dropped:
+
+- Of eight questions about the page on the screen it answered none right.
+- It said that nothing of the kind was on the screen, or made an answer up.
+- It tried to ask a Claude Code session, to open a browser and to look into
+  the mail. The call ran with hands off, so none of that happened.
+
+The app now reads from the server's reports whether the context holds a
+picture:
+
+- **When it holds none**, an empty picture goes out and, a second and a half
+  later, the screen's. The server takes both, and the model sees the screen
+  from the user's next turn on. The one turn in which the drop happened is
+  still answered without a picture.
+- **Before that happens**, the same two go out when the newest picture is
+  20,000 tokens of talk back. The server keeps about half of its window, so
+  a picture that young is not dropped.
+- **When the reports never show a picture** for a minute and a half, the app
+  stops sending for them. Each picture costs about 550 tokens.
+
+| Call | Small numbers read from the page |
+|---|---|
+| The picture was dropped, and nothing sent again | 0 of 8 right |
+| Old turns dropped many times in 13 minutes, with this | 13 of 14 right |
+
+The log shows `gemini: the context holds no picture of the screen any more`
+or `the newest picture of the screen is far back in the context`, and then
+`live: the picture of the screen goes to the model again`.
 
 ## What to expect
 

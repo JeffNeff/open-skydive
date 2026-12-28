@@ -541,6 +541,10 @@ impl SettingsPage {
             row(ui, pal, "Frames / second", |ui| {
                 ui.add(egui::Slider::new(&mut r.frames_per_second, 0.2..=2.0));
             });
+            row(ui, pal, "Voice replies", |ui| {
+                ui.checkbox(&mut r.speak, "Play the model's voice")
+                    .on_hover_text("Off: the call is silent, and what the model says shows as captions on the screen. The next call follows this.");
+            });
             let env = r.api_key_env.clone().unwrap_or_else(|| match r.provider {
                 RealtimeProvider::Gemini => "GEMINI_API_KEY".into(),
                 RealtimeProvider::OpenAi => "OPENAI_API_KEY".into(),
@@ -609,6 +613,11 @@ impl SettingsPage {
                         (TerminalGuard::Review, "Countdown", "Show each command with the review countdown"),
                         (TerminalGuard::Confirm, "Wait for OK", "Show each command and wait for your OK"),
                     ],
+                );
+            });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(&mut b.confirm_unsaid, "In a live call, ask before typing into a terminal what I didn't say").on_hover_text(
+                    "Text that shares no word with what you said waits for your OK. Useful when a coding agent runs in the terminal.",
                 );
             });
             row(ui, pal, "Max steps per task", |ui| {

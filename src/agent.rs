@@ -214,6 +214,11 @@ impl Repeats {
         if self.intents.iter().any(|(k, _)| *k == key) {
             return false;
         }
+        // Another app is opened: going back to the one before it is a step
+        // of its own (Notes, Calculator, Notes), not the same open again.
+        if key.starts_with("app ") {
+            self.intents.retain(|(k, _)| !k.starts_with("app "));
+        }
         self.intents.push((key, now));
         true
     }
@@ -1636,6 +1641,30 @@ impl Agent {
         }
     }
 
+    /// Text nobody said, about to be typed into a terminal in a live call
+    /// (`behavior.confirm_unsaid`, off by default). Where a coding agent runs
+    /// in that terminal, typed text is an instruction to it. Text that holds
+    /// no word of what the user said in the last minutes waits for an OK.
+    ///
+    /// With the terminal guard on "confirm" this adds nothing: the whole
+    /// line is shown before Enter runs it.
+    fn unsaid_verdict(&self, planned: &tools::Planned) -> Verdict {
+        let Action::Type { text } = &planned.action else { return Verdict::Allow };
+        if !self.shared.config.read().behavior.confirm_unsaid
+            || !self.shared.live.load(Ordering::SeqCst)
+            || self.terminal_guard() == crate::config::TerminalGuard::Confirm
+        {
+            return Verdict::Allow;
+        }
+        let Some(app) = self.terminal_app() else { return Verdict::Allow };
+        let said = format!("{} {}", self.shared.request.lock(), crate::realtime::heard_lately());
+        if guard::said_some_of(text, &said) {
+            return Verdict::Allow;
+        }
+        log::info!("guard: text nobody said, for {app}: confirm first");
+        Verdict::Confirm(format!("Type into {app} what you did not say: \u{201c}{}\u{201d}", crate::tools::ellipsize(text.trim(), 80)))
+    }
+
     /// The terminal this action would type into: the focused app when it
     /// is a terminal — or, where the desktop can't be asked (GNOME, KDE,
     /// ...), the terminal the agent opened itself (`track_terminal`).
@@ -1685,6 +1714,11 @@ impl Agent {
                 self.judge_terminal(&app, cmd, verdict)
             }
             Action::Key { combo } => {
+                if let Some(why) = guard::terminal_stops(&planned.action) {
+                    // It may abandon the line, and it stops what runs there.
+                    self.term_line.key(combo);
+                    return (judge_stop_key(self.terminal_guard(), &app, combo, why, verdict), None);
+                }
                 if !guard::terminal_runs(&planned.action) {
                     // Any other key edits the line: it may no longer match
                     // what was typed.
@@ -1831,6 +1865,9 @@ impl Agent {
     }
 
     fn execute_inner(&mut self, call: &ToolCall) -> (String, After) {
+        if call.args.get(crate::llm::BROKEN_ARGS).is_some() {
+            return (BROKEN_CALL.into(), After::Continue);
+        }
         if let Some(r) = self.execute_extension(call) {
             return r;
         }
@@ -1846,7 +1883,10 @@ impl Agent {
         self.confirmed = false;
         let verdict = match guard::check(&planned) {
             Verdict::Allow => match self.field_verdict(&planned) {
-                Verdict::Allow => self.typed_verdict(&planned),
+                Verdict::Allow => match self.typed_verdict(&planned) {
+                    Verdict::Allow => self.unsaid_verdict(&planned),
+                    v => v,
+                },
                 v => v,
             },
             v => v,
@@ -2141,7 +2181,18 @@ impl Agent {
                         && self.shared.config.read().behavior.background_clicks
                     {
                         let t = Instant::now();
-                        match ax::press(e) {
+                        let mut pressed = ax::press(e);
+                        if pressed == Err(ax::REFUSED) {
+                            // A "Cancel" that closes its own panel can give an
+                            // error although it worked. A pointer click after
+                            // it would land on the window behind.
+                            std::thread::sleep(PANEL_CLOSES);
+                            if !ax::on_top(e) {
+                                log::info!("click: the press of {} gave an error, but it is gone: it worked", e.describe());
+                                pressed = Ok(());
+                            }
+                        }
+                        match pressed {
                             Ok(()) => {
                                 log::info!(
                                     "click: pressed {} through Accessibility in {} ms, pointer not moved",
@@ -2265,15 +2316,39 @@ impl Agent {
                 self.last_input_at = Some(Instant::now());
                 ok("ok")
             }
-            Action::OpenApp { name } => {
-                open_app(name)?;
+            Action::OpenApp { name: said } => {
+                // What was said may not be what the app is called: speech
+                // turns "Rex" into "Reks". Open the app it sounds like, or
+                // say which names are near.
+                let (name, renamed) = match open_app(said) {
+                    Ok(()) => (said.clone(), String::new()),
+                    Err(e) => {
+                        let names = crate::apps::installed();
+                        match crate::apps::resolve(&names, said).filter(|app| !app.eq_ignore_ascii_case(said)) {
+                            Some(app) => {
+                                open_app(&app)?;
+                                log::info!("open_app: {said:?} taken as {app:?}");
+                                let renamed = format!(" No app is called {said:?}; this one sounds like it.");
+                                (app, renamed)
+                            }
+                            None => {
+                                let near = crate::apps::near_names(&names, said, 6);
+                                if near.is_empty() {
+                                    return Err(e);
+                                }
+                                anyhow::bail!("no application named {said:?}. The nearest names are: {}. Use one of them, or ask the user which app they mean.", near.join(", "))
+                            }
+                        }
+                    }
+                };
+                let name = &name;
                 if crate::apps::is_browser(name) {
                     self.browser = Some(name.clone());
                 }
                 ok(&match crate::apps::wait_front(name, Duration::from_millis(1500)) {
-                    Some(f) if crate::apps::same_app(&f, name) => format!("ok; {f} is in front"),
-                    Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it."),
-                    None => "ok".to_string(),
+                    Some(f) if crate::apps::same_app(&f, name) => format!("ok; {f} is in front.{renamed}"),
+                    Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it.{renamed}"),
+                    None => format!("ok; opened {name}.{renamed}"),
                 })
             }
             Action::OpenUrl { url, .. } if crate::links::link_error(url).is_some() => {
@@ -2714,6 +2789,20 @@ fn judge_command(
     (verdict, Some((app.to_string(), cmd)))
 }
 
+/// What `behavior.terminal_guard` says about a key that stops the program
+/// running in the terminal `app` ([`guard::terminal_stops`]). With the
+/// guard off, and for a verdict another check already gave, nothing
+/// changes. Otherwise the key waits for the user, with the reason shown.
+fn judge_stop_key(guard: crate::config::TerminalGuard, app: &str, combo: &str, why: &str, verdict: Verdict) -> Verdict {
+    use crate::config::TerminalGuard;
+    match (guard, verdict) {
+        (TerminalGuard::Off, v) => v,
+        (TerminalGuard::Confirm, Verdict::Allow) => Verdict::Confirm(format!("Press {combo} in {app}: {why}")),
+        (TerminalGuard::Review, Verdict::Allow) => Verdict::Review(format!("Press {combo} in {app}: {why}")),
+        (_, v) => v,
+    }
+}
+
 /// The agent's own note of the terminal it opened, for desktops the
 /// compositor can't be asked (`apps::focused_class` is None there): what
 /// the terminal guard falls back to. Set when an OpenApp of a terminal ran
@@ -2749,6 +2838,12 @@ fn track_terminal(current: Option<String>, action: &Action, ok: bool) -> Option<
         _ => current,
     }
 }
+
+/// What the model gets for a call whose arguments were not valid JSON.
+const BROKEN_CALL: &str = "error: not run: the arguments of this call were not valid JSON. Send the whole call again.";
+
+/// How long a panel gets to close after a press that gave an error.
+const PANEL_CLOSES: Duration = Duration::from_millis(300);
 
 /// Added to the instructions in guide mode.
 const GUIDE_PROMPT: &str = "\n\nGUIDE MODE is on: the user does every step themselves. Plan the \
@@ -3148,14 +3243,20 @@ const DONE_MAX: usize = 60;
 fn done_steps(dropped: &[Message]) -> String {
     let mut earlier = 0usize;
     let mut steps: Vec<String> = Vec::new();
-    let mut results: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for m in dropped {
-        if let Message::ToolResult { call_id, text, .. } = m {
-            results.insert(call_id, text);
-        }
-    }
-    for m in dropped {
+    for (i, m) in dropped.iter().enumerate() {
         let Message::Assistant { text, calls } = m else { continue };
+        // A reply's results come right after it, in the order of its calls.
+        // An id is looked up only among those: ids repeat from one reply to
+        // the next (the tag parser numbers each reply's calls from 1, and
+        // some servers send no ids), so a lookup over all the dropped
+        // messages gave every step the result of the last call with its id.
+        let mut results: Vec<(&str, &str)> = dropped[i + 1..]
+            .iter()
+            .map_while(|m| match m {
+                Message::ToolResult { call_id, text, .. } => Some((call_id.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
         if let Some(rest) = text.strip_prefix(DONE_HEAD) {
             for line in rest.lines() {
                 if let Some(n) = line.strip_prefix("(and ").and_then(|l| l.split(' ').next()) {
@@ -3172,8 +3273,11 @@ fn done_steps(dropped: &[Message]) -> String {
             } else {
                 format!(" {}", clip_chars(&c.args.to_string(), 100))
             };
+            // The first result with the id that no earlier call has taken.
             let result = results
-                .get(c.id.as_str())
+                .iter()
+                .position(|(id, _)| *id == c.id)
+                .map(|p| results.remove(p).1)
                 .map(|r| clip_chars(r.lines().next().unwrap_or("").trim(), 100))
                 .unwrap_or_else(|| "(no result)".into());
             steps.push(format!("- {}{args} → {result}", c.name));
@@ -3230,6 +3334,44 @@ mod done_steps_tests {
             note,
             format!("{DONE_HEAD}\n- open_app {{\"name\":\"Blender\"}} → ok: Blender is in front\n- key → ok")
         );
+    }
+
+    /// The tag parser numbers each reply's calls from 1, so two replies
+    /// both have a call with the id `call_1`.
+    #[test]
+    fn replies_that_reuse_an_id_keep_their_own_results() {
+        let mut m = vec![Message::user_text("frame")];
+        m.extend(call("call_1", "open_app", json!({"name": "Mail"}), "ok: Mail is in front"));
+        m.push(Message::user_text("frame"));
+        m.extend(call("call_1", "click", json!({"x": 10, "y": 20}), "missed: nothing to click there"));
+        let note = done_steps(&m);
+        let lines: Vec<&str> = note.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                DONE_HEAD,
+                "- open_app {\"name\":\"Mail\"} → ok: Mail is in front",
+                "- click {\"x\":10,\"y\":20} → missed: nothing to click there",
+            ]
+        );
+    }
+
+    #[test]
+    fn two_calls_of_one_reply_with_the_same_id_are_paired_in_order() {
+        let m = vec![
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![
+                    ToolCall { id: String::new(), name: "click".into(), args: json!({"x": 1}) },
+                    ToolCall { id: String::new(), name: "key".into(), args: json!({}) },
+                ],
+            },
+            Message::ToolResult { call_id: String::new(), name: "click".into(), text: "ok: clicked Save".into() },
+            Message::ToolResult { call_id: String::new(), name: "key".into(), text: "ok: pressed".into() },
+        ];
+        let note = done_steps(&m);
+        let lines: Vec<&str> = note.lines().collect();
+        assert_eq!(lines, vec![DONE_HEAD, "- click {\"x\":1} → ok: clicked Save", "- key → ok: pressed"]);
     }
 
     #[test]
@@ -3350,6 +3492,12 @@ mod repeat_tests {
         assert!(r.quick(&url("https://www.youtube.com/"), t));
         assert!(!r.quick(&url("youtube.com"), t + Duration::from_secs(1)));
         assert!(r.quick(&url("https://mail.google.com"), t + Duration::from_secs(1)));
+        // Going back to an app after another one is no repeat.
+        let app = |n: &str| Action::OpenApp { name: n.into() };
+        assert!(r.quick(&app("Notes"), t));
+        assert!(!r.quick(&app("Notes"), t + Duration::from_secs(1)));
+        assert!(r.quick(&app("Calculator"), t + Duration::from_secs(2)));
+        assert!(r.quick(&app("Notes"), t + Duration::from_secs(3)));
         // Typing and clicking are never "the same thing again".
         assert!(r.quick(&Action::Type { text: "a".into() }, t));
         assert!(r.quick(&Action::Type { text: "a".into() }, t));
@@ -3457,7 +3605,7 @@ mod guide_tests {
 
 #[cfg(test)]
 mod track_tests {
-    use super::{judge_command, track_terminal};
+    use super::{judge_command, judge_stop_key, track_terminal};
     use crate::config::TerminalGuard;
     use crate::guard::Verdict;
     use crate::tools::Action;
@@ -3487,6 +3635,24 @@ mod track_tests {
         // Blocked, or nothing on the line: nothing to guard or log.
         assert_eq!(judge(TerminalGuard::Confirm, Verdict::Block("no".into())), (Verdict::Block("no".into()), None));
         assert_eq!(judge_command(TerminalGuard::Confirm, "terminal", " ".into(), Verdict::Allow), (Verdict::Allow, None));
+    }
+
+    #[test]
+    fn a_key_that_stops_the_terminals_program_waits_for_the_user() {
+        let judge = |g, v| judge_stop_key(g, "Rex", "ctrl+c", "it stops the program that is running there", v);
+        assert_eq!(judge(TerminalGuard::Off, Verdict::Allow), Verdict::Allow);
+        assert_eq!(
+            judge(TerminalGuard::Confirm, Verdict::Allow),
+            Verdict::Confirm("Press ctrl+c in Rex: it stops the program that is running there".into())
+        );
+        assert_eq!(
+            judge(TerminalGuard::Review, Verdict::Allow),
+            Verdict::Review("Press ctrl+c in Rex: it stops the program that is running there".into())
+        );
+        // A verdict another check gave is kept as it is.
+        for v in [Verdict::Block("no".into()), Verdict::Confirm("Sensitive".into()), Verdict::Review("Sensitive".into())] {
+            assert_eq!(judge(TerminalGuard::Confirm, v.clone()), v);
+        }
     }
 
     #[test]

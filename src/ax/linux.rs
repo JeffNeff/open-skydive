@@ -612,17 +612,17 @@ impl super::tree::Tree for Linux {
 
     fn press(&self, n: &Obj) -> Result<(), &'static str> {
         if self.expired() {
-            return Err("the press was refused");
+            return Err(super::REFUSED);
         }
         let Some(index) = press_index(&action_names(n)) else {
             return Err("it has no press action");
         };
         if self.expired() {
-            return Err("the press was refused");
+            return Err(super::REFUSED);
         }
         match do_action(n, index as i32) {
             Some(true) => Ok(()),
-            _ => Err("the press was refused"),
+            _ => Err(super::REFUSED),
         }
     }
 

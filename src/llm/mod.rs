@@ -29,6 +29,24 @@ pub enum Part {
     Image(String),
 }
 
+/// The key that stands in for a call's arguments when they were not valid
+/// JSON (cut off, or badly quoted). Such a call is not run: with its
+/// arguments dropped it would mean something the model did not ask for, such
+/// as `done` with nothing done.
+pub const BROKEN_ARGS: &str = "unreadable_arguments";
+
+/// A call's arguments from their JSON text; see [`BROKEN_ARGS`].
+pub fn call_args(json: &str) -> serde_json::Value {
+    if json.trim().is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str(json).unwrap_or_else(|e| {
+        let raw: String = json.chars().take(300).collect();
+        log::warn!("bad tool arguments ({e}): {raw}");
+        serde_json::json!({ BROKEN_ARGS: raw })
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     pub id: String,

@@ -77,6 +77,11 @@ pub enum Output {
     /// The session's context filled up and the server dropped its oldest
     /// turns (tokens before and after): the request may be gone with them.
     ContextTrimmed { from: u64, to: u64 },
+    /// The context holds no picture of the screen any more, though one was
+    /// sent, or its newest is so far back that the next drop of old turns
+    /// would take it. On a screen that does not change no new one follows
+    /// by itself.
+    PictureWanted,
     TurnComplete,
     Error(String),
     Closed,
@@ -164,6 +169,8 @@ fn start(mut proto: Box<dyn Protocol>, fps: f32) -> Result<(Sender<Input>, Recei
                 pending_frame: None,
                 gate: FrameGate::default(),
                 note: None,
+                last_heard: Instant::now(),
+                last_ping: Instant::now(),
             };
             session.run(&in_rx);
             log::info!(
@@ -348,6 +355,36 @@ struct Session {
     gate: FrameGate,
     /// A note waiting for the next tool result.
     note: Option<String>,
+    /// When the provider was last heard from, and when it was last pinged.
+    last_heard: Instant,
+    last_ping: Instant,
+}
+
+/// A ping goes to the provider this often, so that a line that carries
+/// nothing any more is noticed. Without it a network that went away showed
+/// only when the outgoing sound had filled the system's buffer: more than
+/// a minute in which the user spoke to nobody.
+const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
+/// With no word from the provider for this long, not even an answer to a
+/// ping, the connection counts as dropped and is opened again.
+const QUIET_LIMIT: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(15) };
+
+/// What the user was last heard to say in a live call, for the check of
+/// typed text nobody said ([`crate::guard::said_some_of`]). In memory only.
+static HEARD: parking_lot::Mutex<Vec<(Instant, String)>> = parking_lot::Mutex::new(Vec::new());
+/// How far back a sentence still counts.
+const HEARD_FOR: Duration = Duration::from_secs(120);
+
+fn note_heard(text: &str) {
+    let mut heard = HEARD.lock();
+    heard.retain(|(at, _)| at.elapsed() < HEARD_FOR);
+    heard.push((Instant::now(), text.trim().to_string()));
+}
+
+/// The user's sentences of the last two minutes, joined.
+pub fn heard_lately() -> String {
+    let heard = HEARD.lock();
+    heard.iter().filter(|(at, _)| at.elapsed() < HEARD_FOR).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ")
 }
 
 /// Unchanged screens aren't sent again. Each frame costs the model a few
@@ -357,12 +394,26 @@ struct Session {
 #[derive(Default)]
 struct FrameGate {
     last: Option<(u64, Instant)>,
+    /// The first picture of this connection and when it went, until it
+    /// went a second time or another picture went.
+    first: Option<(Vec<u8>, Instant)>,
+    /// The pictures this connection got.
+    here: u32,
     sent: u32,
     same: u32,
 }
 
 impl FrameGate {
     const KEEPALIVE: Duration = Duration::from_secs(10);
+    /// The first picture of a connection goes a second time this long
+    /// after the first, when no other picture went in between. On a screen
+    /// that does not change it is the only picture for ten seconds, and
+    /// the user's first question is asked within those. In two of 54
+    /// calls the server did not have that picture when the question came:
+    /// the model said it could not read the screen. A server that has the
+    /// first one takes no second one that looks like it: in 14 calls the
+    /// first report counted the same picture tokens with it as without.
+    const FIRST_AGAIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_millis(1500) };
 
     fn hash(jpeg: &[u8]) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -389,11 +440,26 @@ impl FrameGate {
     fn sent(&mut self, jpeg: &[u8], now: Instant) {
         self.last = Some((Self::hash(jpeg), now));
         self.sent += 1;
+        self.here += 1;
+        self.first = (self.here == 1).then(|| (jpeg.to_vec(), now));
+    }
+
+    /// The first picture of this connection, when it is time for it to go
+    /// a second time (see [`FrameGate::FIRST_AGAIN`]). Once.
+    fn due(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.first.as_ref().is_some_and(|(_, at)| now.duration_since(*at) >= Self::FIRST_AGAIN) {
+            return None;
+        }
+        let (jpeg, _) = self.first.take()?;
+        self.sent(&jpeg, now);
+        Some(jpeg)
     }
 
     /// A new connection: it has seen nothing yet.
     fn reset(&mut self) {
         self.last = None;
+        self.first = None;
+        self.here = 0;
     }
 }
 
@@ -487,6 +553,8 @@ impl Session {
     fn adopt(&mut self, (ws, early): (Ws, Vec<Output>)) -> Flow {
         self.ws = ws;
         self.gate.reset();
+        self.last_heard = Instant::now();
+        self.last_ping = Instant::now();
         for o in early {
             if self.out.send(o).is_err() {
                 return Flow::Stop;
@@ -581,8 +649,27 @@ impl Session {
                 self.send(m)?;
             }
         }
+        if let Some(jpeg) = self.gate.due(Instant::now()) {
+            log::debug!("realtime: the first picture of this connection goes a second time");
+            self.last_frame = Some(Instant::now());
+            for m in self.proto.encode(Input::Frame(jpeg)) {
+                self.send(m)?;
+            }
+        }
 
-        let text = match self.ws.read() {
+        if self.last_ping.elapsed() >= PING_EVERY {
+            self.last_ping = Instant::now();
+            self.ws
+                .send(Message::Ping(Vec::new().into()))
+                .map_err(|e| StepError::Failed(format!("realtime send: {e}")))?;
+        }
+
+        let read = self.ws.read();
+        if read.is_ok() {
+            // Anything counts: a message, or the answer to a ping.
+            self.last_heard = Instant::now();
+        }
+        let text = match read {
             Ok(Message::Text(t)) => t.to_string(),
             Ok(Message::Binary(b)) => String::from_utf8_lossy(&b).into_owned(),
             Ok(Message::Close(frame)) => {
@@ -598,6 +685,13 @@ impl Session {
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
+                if self.last_heard.elapsed() > QUIET_LIMIT {
+                    return Err(StepError::Failed(format!(
+                        "no word from {} for {} seconds",
+                        self.proto.name(),
+                        QUIET_LIMIT.as_secs_f32().round()
+                    )));
+                }
                 return Ok(Flow::Continue);
             }
             Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::AlreadyClosed) => {
@@ -609,6 +703,9 @@ impl Session {
         for ev in self.proto.decode(&text) {
             match ev {
                 Event::Out(o) => {
+                    if let Output::UserTranscript { text, done: true } = &o {
+                        note_heard(text);
+                    }
                     if self.out.send(o).is_err() {
                         // Nobody is listening any more.
                         let _ = self.ws.close(None);
@@ -865,6 +962,87 @@ mod tests {
         assert_eq!((g.sent, g.same), (4, 3));
     }
 
+    /// In two of 54 calls with a picture that did not change, the model
+    /// had no picture of the screen when the first question came. The
+    /// picture had gone once, right after the connection was set up, and
+    /// would not have gone again for ten seconds.
+    #[test]
+    fn the_first_picture_of_a_connection_goes_a_second_time() {
+        let mut g = FrameGate::default();
+        let t = Instant::now();
+        assert_eq!(g.due(t), None, "nothing went yet");
+        assert!(g.admit(&[1, 2, 3], t));
+        assert_eq!(g.due(t + FrameGate::FIRST_AGAIN - Duration::from_millis(1)), None);
+        // The live loop offers the same screen meanwhile: held back as ever.
+        assert!(!g.admit(&[1, 2, 3], t + Duration::from_millis(100)));
+        assert_eq!(g.due(t + FrameGate::FIRST_AGAIN), Some(vec![1, 2, 3]));
+        assert_eq!(g.due(t + Duration::from_secs(5)), None, "once");
+        // The ten seconds count from the second time.
+        assert!(!g.admit(&[1, 2, 3], t + Duration::from_secs(10)));
+        assert!(g.admit(&[1, 2, 3], t + FrameGate::FIRST_AGAIN + Duration::from_secs(10)));
+        assert_eq!((g.sent, g.same), (3, 2));
+
+        // Another picture went in between: the newest one is what counts.
+        let mut g = FrameGate::default();
+        assert!(g.admit(&[1], t));
+        assert!(g.admit(&[2], t + Duration::from_millis(200)));
+        assert_eq!(g.due(t + Duration::from_secs(5)), None);
+        // A new connection has seen nothing: its first picture goes twice too.
+        g.reset();
+        assert_eq!(g.due(t + Duration::from_secs(6)), None);
+        assert!(g.admit(&[2], t + Duration::from_secs(6)));
+        assert_eq!(g.due(t + Duration::from_secs(6) + FrameGate::FIRST_AGAIN), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_still_screen_reaches_the_server_twice() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            assert_eq!(ws.read().unwrap().into_text().unwrap().as_str(), "setup");
+            ws.send(Message::text("ready")).unwrap();
+            let mut got = Vec::new();
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(t)) => {
+                        got.push((t.to_string(), Instant::now()));
+                        ws.send(Message::text(format!("echo {t}"))).unwrap();
+                    }
+                    Ok(Message::Close(_)) => {
+                        let _ = ws.flush();
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            got
+        });
+        let (tx, rx) = start(Box::new(Echo { url: format!("ws://127.0.0.1:{port}/") }), 1.0).unwrap();
+        assert_eq!(rx.recv().unwrap(), Output::Ready);
+        // One picture, and no other after it: a screen that does not change.
+        tx.send(Input::Frame(vec![7, 7, 7])).unwrap();
+        for _ in 0..2 {
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)).expect("the picture") {
+                    Output::ModelTranscript { text, .. } if text == "echo frame 3" => break,
+                    _ => {}
+                }
+            }
+        }
+        tx.send(Input::Close).unwrap();
+        loop {
+            if rx.recv_timeout(Duration::from_secs(5)).expect("closed") == Output::Closed {
+                break;
+            }
+        }
+        let got = server.join().unwrap();
+        assert_eq!(got.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["frame 3", "frame 3"]);
+        assert!(got[1].1.duration_since(got[0].1) >= FrameGate::FIRST_AGAIN - Duration::from_millis(50));
+    }
+
     #[test]
     fn a_note_rides_on_a_tool_result() {
         let j: serde_json::Value = serde_json::from_str(&with_note(r#"{"ok":true}"#, "remember")).unwrap();
@@ -944,6 +1122,46 @@ mod tests {
         let _ = ws.flush();
         // Let the client read the close before the socket goes.
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_line_that_goes_quiet_is_opened_again() {
+        // The first server takes the call and then answers nothing, not
+        // even a ping: a network that went away. The second one works.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut quiet = tungstenite::accept(tcp).unwrap();
+            assert_eq!(quiet.read().unwrap().into_text().unwrap().as_str(), "setup");
+            quiet.send(Message::text("ready")).unwrap();
+            // The line stays open and silent while the next call is taken.
+            let held = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                drop(quiet);
+            });
+            serve_one(&listener, |ws| {
+                let t = ws.read().unwrap().into_text().unwrap().to_string();
+                ws.send(Message::text(format!("echo {t}"))).unwrap();
+                let _ = ws.read();
+            });
+            held.join().unwrap();
+        });
+        let (tx, rx) = start(Box::new(Echo { url: format!("ws://127.0.0.1:{port}/") }), 1.0).unwrap();
+        assert_eq!(rx.recv().unwrap(), Output::Ready);
+        let began = Instant::now();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Restarted);
+        assert!(began.elapsed() < Duration::from_secs(3), "noticed by the quiet, not by the server going away");
+        tx.send(Input::Text("again".into())).unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("echo after reconnecting") {
+                Output::ModelTranscript { text, .. } if text == "echo text again" => break,
+                Output::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        tx.send(Input::Close).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

@@ -6,6 +6,10 @@
 //! The matching logic is plain Rust and tested everywhere; the lookups are
 //! macOS only and return nothing elsewhere.
 
+/// What [`press`] answers when the element was there and the app gave an
+/// error for its press action. The press may have worked all the same.
+pub const REFUSED: &str = "the press was refused";
+
 /// One element of another app's interface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Element {
@@ -510,6 +514,10 @@ pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     tree::web_area(&mac::Mac)
 }
 #[cfg(target_os = "macos")]
+pub fn window_text(max_chars: usize) -> (String, bool) {
+    tree::window_text(&mac::Mac, max_chars)
+}
+#[cfg(target_os = "macos")]
 pub use mac::{screen_key, trusted};
 
 #[cfg(target_os = "linux")]
@@ -561,6 +569,11 @@ pub fn board_labels() -> Vec<Element> {
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     let l = linux::Linux::new()?;
     tree::web_area(&l)
+}
+#[cfg(target_os = "linux")]
+pub fn window_text(max_chars: usize) -> (String, bool) {
+    let Some(l) = linux::Linux::new() else { return (String::new(), false) };
+    tree::window_text(&l, max_chars)
 }
 #[cfg(target_os = "linux")]
 pub use linux::{screen_key, trusted};
@@ -703,6 +716,10 @@ pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn window_text(_: usize) -> (String, bool) {
+    (String::new(), false)
 }
 
 

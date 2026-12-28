@@ -326,8 +326,31 @@ fn string(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|s| s.as_str()).map(str::to_string)
 }
 
+/// A required text. Some models hand a number over as a number
+/// (`{"text": 95}`): its digits are the text.
 fn req_str(v: &Value, k: &str) -> Result<String> {
-    string(v, k).ok_or_else(|| anyhow!("missing string '{k}'"))
+    let number = || v.get(k).filter(|n| n.is_number()).map(|n| n.to_string());
+    string(v, k).or_else(number).ok_or_else(|| anyhow!("missing string '{k}'"))
+}
+
+/// The text to type. The tool says "use \n for Enter", and a model
+/// sometimes escapes the backslash: the text then ends in a backslash and
+/// an n, not in a newline. Typed as it came, those two characters show up
+/// in the field and Enter is never pressed. At the end of the text they
+/// mean Enter. Anywhere else they stay as written: they may be code the
+/// user asked for, such as `printf("a\n")`. So does `\\n`, a backslash
+/// the model escaped on purpose.
+fn typed_text(mut text: String) -> String {
+    let mut enters = 0;
+    while let Some(rest) = text.strip_suffix("\\n") {
+        if rest.ends_with('\\') {
+            break;
+        }
+        text.truncate(rest.len());
+        enters += 1;
+    }
+    text.push_str(&"\n".repeat(enters));
+    text
 }
 
 /// Some models send `"coordinate": [x, y]` or `"point": [x, y]` instead of
@@ -439,6 +462,8 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             clicks: match name.as_str() {
                 "double_click" => 2,
                 "triple_click" => 3,
+                // Not in the tool's description, but models write it.
+                _ if a.get("double_click").is_some_and(|v| v == true || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))) => 2,
                 _ => num(&a, "clicks").map(|c| c.clamp(1.0, 3.0) as u32).unwrap_or(1),
             },
             target,
@@ -465,7 +490,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             dx: notches(num(&a, "dx").unwrap_or(0.0)),
             dy: notches(num(&a, "dy").unwrap_or(0.0)),
         },
-        "type_text" | "type" | "write" => Action::Type { text: req_str(&a, "text")? },
+        "type_text" | "type" | "write" => Action::Type { text: typed_text(req_str(&a, "text")?) },
         "key" | "press" | "hotkey" | "key_press" => Action::Key {
             combo: string(&a, "combo")
                 .or_else(|| string(&a, "key"))
@@ -583,6 +608,39 @@ mod tests {
 
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "1".into(), name: name.into(), args }
+    }
+
+    #[test]
+    fn a_double_click_flag_and_a_number_as_text_are_understood() {
+        for flag in [json!(true), json!("True")] {
+            let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": flag}))).unwrap();
+            assert!(matches!(p.action, Action::Click { clicks: 2, .. }), "{flag}");
+        }
+        let p = parse(&call("click", json!({"x": 1, "y": 2, "double_click": false}))).unwrap();
+        assert!(matches!(p.action, Action::Click { clicks: 1, .. }));
+        assert_eq!(parse(&call("type_text", json!({"text": 95}))).unwrap().action, Action::Type { text: "95".into() });
+        assert!(parse(&call("type_text", json!({"text": null}))).is_err());
+    }
+
+    #[test]
+    fn a_backslash_and_an_n_at_the_end_of_typed_text_is_enter() {
+        let typed = |text: &str| match parse(&call("type_text", json!({"text": text}))).unwrap().action {
+            Action::Type { text } => text,
+            other => panic!("{other:?}"),
+        };
+        // From a real call: the model sent these two characters, they were
+        // typed into the terminal and the command never ran.
+        assert_eq!(typed("screen -ls\\n"), "screen -ls\n");
+        assert_eq!(typed("continue\\n\\n"), "continue\n\n");
+        // A real newline and plain text are left alone.
+        assert_eq!(typed("ls\n"), "ls\n");
+        assert_eq!(typed("continue"), "continue");
+        // Inside the text it may be code, and so may an escaped backslash.
+        assert_eq!(typed("printf(\"a\\n\")"), "printf(\"a\\n\")");
+        assert_eq!(typed("echo a\\\\n"), "echo a\\\\n");
+        // The guard sees the command run, as it does for a real newline.
+        let p = parse(&call("type_text", json!({"text": "rm -rf build\\n"}))).unwrap();
+        assert!(crate::guard::terminal_runs(&p.action));
     }
 
     #[test]

@@ -419,6 +419,9 @@ pub struct BehaviorConfig {
     /// Enter): wait for an OK showing the command, pause with a countdown,
     /// or don't check. Off by default; works on macOS too.
     pub terminal_guard: TerminalGuard,
+    /// In a live call, wait for an OK before typing text into a terminal
+    /// that holds no word of what you said. Off by default.
+    pub confirm_unsaid: bool,
     pub max_turns: u32,
     /// Opens the bar, or stops a running session.
     pub hotkey: String,
@@ -454,6 +457,7 @@ impl Default for BehaviorConfig {
             review_seconds: 3.0,
             confirm_sends: true,
             terminal_guard: TerminalGuard::Off,
+            confirm_unsaid: false,
             max_turns: 200,
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,
@@ -653,6 +657,36 @@ pub struct RealtimeConfig {
     pub language: Option<String>,
     /// Screen frames per second sent to the model (providers cap this).
     pub frames_per_second: f32,
+    /// Play the model's voice in a live call. Off: the call is silent and
+    /// what the model says shows only as captions on screen.
+    pub speak: bool,
+    /// How finely the model looks at each frame of the screen: "low",
+    /// "medium" or "high". Unset leaves it to the provider. With "high"
+    /// small text is read better, and each frame takes more of the context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_resolution: Option<String>,
+    /// The languages the user speaks in a live call, as BCP-47 codes, for
+    /// the written record of what they say: `["tr-TR", "en-US"]` for
+    /// Turkish with English terms in it. Empty: the provider detects the
+    /// language. (Gemini only.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hear_languages: Vec<String>,
+    /// Words the written record of what the user says should get right:
+    /// names and terms of the trade, such as "commit" or "rebase". Up to a
+    /// hundred work best. (Gemini only.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
+    /// Add the names of the apps on this computer to `vocabulary`, the open
+    /// ones first, so that "open Ghostty" is written down right whatever
+    /// ending the name carries. Without it a name that is not in the list
+    /// can come out as a word that is. (Gemini only.)
+    #[serde(default)]
+    pub hear_app_names: bool,
+    /// How many times a live call that dropped is called again by itself,
+    /// with a growing wait before each try. 0: the microphone goes off and
+    /// a click calls again.
+    #[serde(default)]
+    pub redial: u32,
 }
 
 impl Default for RealtimeConfig {
@@ -666,6 +700,12 @@ impl Default for RealtimeConfig {
             voice: None,
             language: None,
             frames_per_second: 1.0,
+            speak: true,
+            media_resolution: None,
+            hear_languages: Vec::new(),
+            vocabulary: Vec::new(),
+            hear_app_names: false,
+            redial: 0,
         }
     }
 }
