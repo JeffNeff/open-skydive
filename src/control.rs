@@ -492,15 +492,15 @@ fn ease_in_out(t: f32) -> f32 {
     }
 }
 
-/// Parse `cmd+shift+t` style combos. The last key is the one pressed; the
-/// others are held.
-/// The names of the keys in `combo`, in lower case. The one place that says
-/// how a combo is split, so the guard reads it as it is pressed: "cmd-enter"
-/// is Cmd+Return to both.
+/// The names of the keys in `combo` ("cmd+shift+t"), in lower case. The one
+/// place that says how a combo is split, so the guard reads it as it is
+/// pressed: "cmd-enter" is Cmd+Return to both. "page_down" and "Page Down"
+/// are "pagedown".
 pub fn combo_parts(combo: &str) -> Vec<String> {
     let parts: Vec<String> = combo
         .split(['+', '-'])
         .map(|p| p.trim().to_lowercase())
+        .map(|p| if p.chars().count() > 1 { p.replace(['_', ' '], "") } else { p })
         .filter(|p| !p.is_empty())
         .collect();
     // "cmd+-" / "ctrl++" style combos lose the key in the split above.
@@ -598,7 +598,7 @@ fn name_to_key(name: &str) -> Result<Key> {
         "ctrl" | "control" => Key::Control,
         "alt" | "option" | "opt" => Key::Alt,
         "shift" => Key::Shift,
-        "enter" | "return" => Key::Return,
+        "enter" | "return" | "kpenter" => Key::Return,
         "esc" | "escape" => Key::Escape,
         "tab" => Key::Tab,
         "space" | "spacebar" | " " => Key::Space,
@@ -663,6 +663,9 @@ mod tests {
         assert_eq!(parse_combo("cmd++").unwrap(), vec![Key::Meta, Key::Unicode('+')]);
         assert_eq!(parse_combo("cmd+-").unwrap(), vec![Key::Meta, Key::Unicode('-')]);
         assert_eq!(parse_combo(" ").unwrap(), vec![Key::Space]);
+        assert_eq!(parse_combo("page_down").unwrap(), vec![Key::PageDown]);
+        assert_eq!(parse_combo("cmd+Arrow Up").unwrap(), vec![Key::Meta, Key::UpArrow]);
+        assert_eq!(parse_combo("cmd+_").unwrap(), vec![Key::Meta, Key::Unicode('_')]);
         // Only a modifier is held, and a control character is no key.
         for combo in ["enter+a", "space+tab", "cmd+enter+shift", "\n", "\r", ""] {
             assert!(parse_combo(combo).is_err(), "{combo:?}");

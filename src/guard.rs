@@ -204,7 +204,7 @@ pub fn return_sends(role: &str, label: &str, app: Option<&str>) -> bool {
 pub fn send_key(combo: &str, role: &str, label: &str, app: Option<&str>) -> Option<String> {
     let n = normalise_combo(combo);
     let (mods, key) = n.rsplit_once('+').map(|(m, k)| (m.to_string(), k.to_string())).unwrap_or((String::new(), n.clone()));
-    let enter = matches!(key.as_str(), "enter" | "return" | "kp_enter");
+    let enter = key == "enter";
     let place = if label.trim().is_empty() { "the text box".to_string() } else { format!("\u{201c}{}\u{201d}", label.trim()) };
     if (enter || key == "space") && !text_entry(role) && risky_click(label) {
         return Some(format!("Press \u{201c}{}\u{201d}", label.trim()));
@@ -248,7 +248,7 @@ pub(crate) fn normalise_combo(c: &str) -> String {
             "command" | "meta" | "super" | "win" | "windows" => "cmd".to_string(),
             "option" | "opt" => "alt".to_string(),
             "control" => "ctrl".to_string(),
-            "return" => "enter".to_string(),
+            "return" | "kpenter" => "enter".to_string(),
             "spacebar" | " " => "space".to_string(),
             "del" | "forwarddelete" => "delete".to_string(),
             _ => p,
@@ -307,7 +307,7 @@ pub fn terminal_runs(action: &Action) -> bool {
             }
             // The last key is what the terminal receives: shift+enter,
             // ctrl+enter and the rest send CR too.
-            n.rsplit('+').next().is_some_and(|k| k == "enter" || k == "return" || k == "kp_enter")
+            n.rsplit('+').next().is_some_and(|k| k == "enter")
         }
         Action::Type { text } => text.contains(['\n', '\r']),
         _ => false,
@@ -530,7 +530,7 @@ mod tests {
     /// each has to meet the same check.
     #[test]
     fn a_key_is_judged_by_what_it_presses_not_by_its_spelling() {
-        for combo in ["cmd+enter", "cmd-enter", "win+enter", "windows-return", "Meta - Return", "control-return", "cmd+cmd+enter", "cmd+shift+enter"] {
+        for combo in ["cmd+enter", "cmd-enter", "cmd+KP_Enter", "win+enter", "windows-return", "Meta - Return", "control-return", "cmd+cmd+enter", "cmd+shift+enter"] {
             assert!(crate::control::parse_combo(combo).is_ok(), "{combo:?} is pressed");
             assert!(send_key(combo, "AXTextArea", "Message Body", None).is_some(), "{combo:?} in a mail");
         }

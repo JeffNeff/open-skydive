@@ -50,8 +50,17 @@ four seconds. A line that only goes quiet, because the network went away,
 is noticed too: the app pings the provider every five seconds, and when
 nothing has come back for fifteen it treats the connection as dropped.
 
+When the provider can't be reached at all (a closed lid, a change of
+Wi-Fi), the app waits up to two minutes for the network and then goes on
+with the same call, which still knows what was said. What you say during a
+longer break is not sent.
+
 If opening it again fails, the call ends, the microphone goes off, and a
 click on it calls again.
+
+Sometimes the provider only gives a new, empty session; Gemini does so
+about once an hour. A task that was under way in the last two minutes is
+then carried on. An older request is not: ask for it again.
 
 Someone who works by voice has no hand on the mouse for that click.
 `redial` makes the app call again by itself:
@@ -70,6 +79,14 @@ The app does not call again when that cannot help: a missing permission,
 no screen to show, a key the provider refuses, a model it does not have.
 While it waits, Stop or turning the microphone off ends the waiting. What
 you say during the wait is not heard by anyone.
+
+## A call nobody uses
+
+An open call sends the microphone and the screen to the provider all the
+while. When nobody has spoken or typed, and the model has said and done
+nothing, for 30 minutes, the app hangs up and turns the microphone off.
+`idle_minutes` under `[realtime]` changes that; 0 keeps the call open until
+you hang up.
 
 ## Hearing two languages and the terms of your trade
 

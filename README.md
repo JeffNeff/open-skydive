@@ -180,6 +180,7 @@ provider = "gemini"         # gemini | openai
 frames_per_second = 1.0
 # speak = false                          # a silent call: captions only
 # redial = 3                             # call again by itself after a drop
+# idle_minutes = 30                      # hang up after this much silence (0: never)
 # media_resolution = "high"              # read small text better (more tokens)
 # hear_languages = ["tr-TR", "en-US"]    # Gemini: the languages you speak
 # vocabulary = ["rebase", "endpoint"]    # Gemini: words to write down right
