@@ -560,6 +560,11 @@ impl Session {
             let away = unreachable(&e);
             if away {
                 log::warn!("realtime: {} can't be reached ({e:#})", self.proto.name());
+                // At once: one try can take many seconds to fail.
+                if !told {
+                    told = true;
+                    let _ = self.out.send(Output::Offline);
+                }
             } else if resuming {
                 log::warn!("realtime: could not resume ({e:#}); starting a new session");
                 self.proto.forget_resumption();
@@ -569,13 +574,7 @@ impl Session {
             }
             wait = match waits.next() {
                 Some(w) => *w,
-                None if away && began.elapsed() < AWAY_LIMIT => {
-                    if !told {
-                        told = true;
-                        let _ = self.out.send(Output::Offline);
-                    }
-                    RETRY_WAITS[RETRY_WAITS.len() - 1]
-                }
+                None if away && began.elapsed() < AWAY_LIMIT => RETRY_WAITS[RETRY_WAITS.len() - 1],
                 None => break e,
             };
         };
@@ -1246,11 +1245,11 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A stand-in whose session can be resumed, and whose address changes
-    /// with each connection: a port nobody listens on is a network that is
-    /// away.
+    /// A stand-in whose session can be resumed. For each connection in turn
+    /// there is a port, or none: the network is away. (A port nobody
+    /// listens on would do too, but Windows takes two seconds to say so.)
     struct Roaming {
-        ports: std::collections::VecDeque<u16>,
+        ports: Vec<Option<u16>>,
         at: std::cell::Cell<usize>,
         resumable: bool,
     }
@@ -1262,7 +1261,8 @@ mod tests {
         fn request(&self) -> Result<Request> {
             use tungstenite::client::IntoClientRequest;
             let i = self.at.replace(self.at.get() + 1).min(self.ports.len() - 1);
-            Ok(format!("ws://127.0.0.1:{}/", self.ports[i]).into_client_request()?)
+            let port = self.ports[i].ok_or_else(|| std::io::Error::new(ErrorKind::NetworkUnreachable, "no network"))?;
+            Ok(format!("ws://127.0.0.1:{port}/").into_client_request()?)
         }
         fn setup(&mut self) -> Vec<String> {
             vec![if self.resumable { "resume" } else { "fresh" }.into()]
@@ -1296,13 +1296,8 @@ mod tests {
         }
     }
 
-    /// A port that refuses connections: bound once, so nothing else has it.
-    fn dead_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-    }
-
-    fn roaming(ports: &[u16]) -> Box<Roaming> {
-        Box::new(Roaming { ports: ports.iter().copied().collect(), at: Default::default(), resumable: true })
+    fn roaming(ports: &[Option<u16>]) -> Box<Roaming> {
+        Box::new(Roaming { ports: ports.to_vec(), at: Default::default(), resumable: true })
     }
 
     /// A network that was away for a moment does not cost the call its
@@ -1327,9 +1322,8 @@ mod tests {
             second.send(Message::text(format!("{setup}: {t}"))).unwrap();
             let _ = second.read();
         });
-        let away = dead_port();
-        // Two more tries than there are fixed waits.
-        let ports = [port, away, away, away, away, away, port];
+        // More tries than there are fixed waits.
+        let ports = [Some(port), None, None, None, None, None, None, Some(port)];
         let (tx, rx) = start(roaming(&ports), 1.0).unwrap();
         assert_eq!(rx.recv().unwrap(), Output::Ready);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Offline);
@@ -1353,7 +1347,7 @@ mod tests {
             ws.send(Message::text("ready")).unwrap();
             busy_close(&mut ws);
         });
-        let (tx, rx) = start(roaming(&[port, dead_port()]), 1.0).unwrap();
+        let (tx, rx) = start(roaming(&[Some(port), None]), 1.0).unwrap();
         assert_eq!(rx.recv().unwrap(), Output::Ready);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Offline);
         let asked = Instant::now();
