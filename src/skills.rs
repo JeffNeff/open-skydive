@@ -497,6 +497,18 @@ pub fn use_skill(cfg: &SkillsConfig, args: &Value) -> Result<String> {
     use_skill_from(&active(cfg), args)
 }
 
+/// `call` as a `use_skill` call, when a skill's name was called as if it
+/// were a tool: `linkedin()` means `use_skill(name: "linkedin")`. For names
+/// that are no tool's.
+pub fn called_by_name(skills: &[Skill], name: &str, args: &Value) -> Option<Value> {
+    let skill = find(skills, name)?;
+    let mut out = json!({"name": skill.name});
+    if let Some(file) = args.get("file") {
+        out["file"] = file.clone();
+    }
+    Some(out)
+}
+
 pub fn use_skill_from(skills: &[Skill], args: &Value) -> Result<String> {
     let name = args
         .get("name")
@@ -707,6 +719,11 @@ mod tests {
         assert!(out.contains("notes.md") && out.contains("ref/deep.txt"));
         assert_eq!(use_skill_from(&skills, &json!({"name": "trip-planner", "file": "ref/deep.txt"})).unwrap(), "deep");
         assert!(use_skill_from(&skills, &json!({"name": "nope"})).is_err());
+        assert_eq!(called_by_name(&skills, "nope", &json!({})), None);
+        let first = skills[0].name.clone();
+        let args = called_by_name(&skills, &first.to_uppercase(), &json!({"reason": "x"})).unwrap();
+        assert_eq!(args, json!({"name": first}));
+        assert!(use_skill_from(&skills, &args).is_ok());
 
         // Import a single file without frontmatter.
         let src = temp("src");

@@ -1313,9 +1313,13 @@ impl Agent {
         let mut all = ax::controls_near(pf, 120.0);
         all.extend(near);
         let request = self.shared.request.lock().clone();
-        crate::decider::settle(Some(&cfg), &request, target, pf, under, all, check, self.display(), || {
+        let settled = crate::decider::settle(Some(&cfg), &request, target, pf, under, all, check, self.display(), || {
             self.feed.latest().map(|f| f.jpeg)
-        })
+        });
+        if let Some(refused) = crate::decider::take_refusal() {
+            self.shared.notice(refused);
+        }
+        settled
     }
 
     /// Where the chess square `target` names is, from the board's file and
@@ -1512,8 +1516,25 @@ impl Agent {
         hub.wait_ready(Duration::from_millis(1500));
     }
 
+    /// The `use_skill` call that is meant when the model calls a skill's
+    /// name as a tool. None for the name of a tool there is.
+    fn skill_called_as_tool(&self, call: &ToolCall) -> Option<ToolCall> {
+        if call.name == skills::TOOL
+            || crate::tools::specs().iter().any(|s| s.name == call.name)
+            || mcp::Hub::global().find(&call.name).is_some()
+        {
+            return None;
+        }
+        let active = skills::active(&self.shared.config.read().skills);
+        let args = skills::called_by_name(&active, &call.name, &call.args)?;
+        log::info!("{} is a skill, not a tool: read as use_skill", call.name);
+        Some(ToolCall { id: call.id.clone(), name: skills::TOOL.into(), args })
+    }
+
     /// Run a skill or MCP tool call. `None` when the call is neither.
     fn execute_extension(&mut self, call: &ToolCall) -> Option<(String, After)> {
+        let meant = self.skill_called_as_tool(call);
+        let call = meant.as_ref().unwrap_or(call);
         if call.name == skills::TOOL {
             let cfg = self.shared.config.read().skills.clone();
             let name = call.args.get("name").and_then(|v| v.as_str()).unwrap_or("?");

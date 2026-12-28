@@ -20,7 +20,7 @@ use crate::config::{RealtimeConfig, RealtimeProvider};
 use crate::llm::{ToolCall, ToolSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -82,6 +82,8 @@ pub enum Output {
     /// would take it. On a screen that does not change no new one follows
     /// by itself.
     PictureWanted,
+    /// The network is gone; the session waits a while for it to come back.
+    Offline,
     TurnComplete,
     Error(String),
     Closed,
@@ -169,6 +171,7 @@ fn start(mut proto: Box<dyn Protocol>, fps: f32) -> Result<(Sender<Input>, Recei
                 pending_frame: None,
                 gate: FrameGate::default(),
                 note: None,
+                held: Default::default(),
                 last_heard: Instant::now(),
                 last_ping: Instant::now(),
             };
@@ -239,6 +242,18 @@ const RETRY_WAITS: [Duration; 3] = if cfg!(test) {
 } else {
     [Duration::from_millis(300), Duration::from_secs(1), Duration::from_secs(3)]
 };
+/// How long a call waits for a network that went away (a closed lid, a
+/// change of Wi-Fi) before it gives up, trying every few seconds.
+const AWAY_LIMIT: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(120) };
+/// Speech older than this is not sent once the connection is back.
+const STALE_SPEECH: Duration = Duration::from_secs(8);
+
+/// Whether `e` says that the provider could not be reached, rather than
+/// that it answered and refused. The session is still there to be resumed.
+fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<std::io::Error>())
+}
+
 /// Drops within a minute of each other before the call gives up.
 const MAX_DROPS: u32 = 3;
 
@@ -355,6 +370,8 @@ struct Session {
     gate: FrameGate,
     /// A note waiting for the next tool result.
     note: Option<String>,
+    /// What came in while there was no connection.
+    held: std::collections::VecDeque<Input>,
     /// When the provider was last heard from, and when it was last pinged.
     last_heard: Instant,
     last_ping: Instant,
@@ -501,11 +518,11 @@ impl Session {
                         Flow::Stop
                     } else {
                         log::info!("realtime: connection dropped ({why}); reconnecting");
-                        self.reconnect(&why)
+                        self.reconnect(&why, input)
                     }
                 }
                 // The server asked us to move: not a drop.
-                Err(StepError::Resume) => self.reconnect(""),
+                Err(StepError::Resume) => self.reconnect("", input),
             };
             if let Flow::Stop = flow {
                 return;
@@ -515,38 +532,76 @@ impl Session {
 
     /// Resume the session when the provider can; otherwise (or when the
     /// server refuses: "session not found or expired") start a fresh one,
-    /// a few times, so a drop doesn't end the call.
-    fn reconnect(&mut self, why: &str) -> Flow {
+    /// a few times, so a drop doesn't end the call. While the provider
+    /// can't be reached at all, wait for the network, up to
+    /// [`AWAY_LIMIT`], and keep the session: it is still there to resume.
+    fn reconnect(&mut self, why: &str, input: &Receiver<Input>) -> Flow {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
-        let mut last_err = None;
-        if self.proto.can_resume() {
-            match open(self.proto.as_mut()) {
-                Ok(opened) => return self.adopt(opened),
-                Err(e) => {
-                    log::warn!("realtime: could not resume ({e:#}); starting a new session");
-                    self.proto.forget_resumption();
-                    last_err = Some(e);
-                }
+        let began = Instant::now();
+        let mut told = false;
+        let mut waits = RETRY_WAITS.iter();
+        // A resume is tried at once, a fresh session after a moment.
+        let mut wait = if self.proto.can_resume() { Duration::ZERO } else { *waits.next().unwrap_or(&POLL) };
+        let last_err = loop {
+            if let Flow::Stop = self.hold(input, wait, began) {
+                return Flow::Stop;
             }
-        }
-        for wait in RETRY_WAITS {
-            std::thread::sleep(wait);
-            match open(self.proto.as_mut()) {
+            let resuming = self.proto.can_resume();
+            let e = match open(self.proto.as_mut()) {
                 Ok(opened) => {
-                    let _ = self.out.send(Output::Restarted);
+                    if !resuming {
+                        let _ = self.out.send(Output::Restarted);
+                    }
                     return self.adopt(opened);
                 }
-                Err(e) => {
-                    log::warn!("realtime: new session failed ({e:#})");
-                    last_err = Some(e);
-                }
+                Err(e) => e,
+            };
+            let away = unreachable(&e);
+            if away {
+                log::warn!("realtime: {} can't be reached ({e:#})", self.proto.name());
+            } else if resuming {
+                log::warn!("realtime: could not resume ({e:#}); starting a new session");
+                self.proto.forget_resumption();
+                waits = RETRY_WAITS.iter();
+            } else {
+                log::warn!("realtime: new session failed ({e:#})");
             }
-        }
-        let detail = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+            wait = match waits.next() {
+                Some(w) => *w,
+                None if away && began.elapsed() < AWAY_LIMIT => {
+                    if !told {
+                        told = true;
+                        let _ = self.out.send(Output::Offline);
+                    }
+                    RETRY_WAITS[RETRY_WAITS.len() - 1]
+                }
+                None => break e,
+            };
+        };
+        let detail = format!("{last_err:#}");
         let msg = if why.is_empty() { detail } else { format!("{why} (reconnecting failed: {detail})") };
         let _ = self.out.send(Output::Error(msg));
         Flow::Stop
+    }
+
+    /// Wait before the next try, keeping what comes in for the connection
+    /// to come. [`Flow::Stop`] when the user hangs up meanwhile. After a
+    /// longer break what was said during it is dropped: played into the
+    /// call all at once it would answer nothing any more.
+    fn hold(&mut self, input: &Receiver<Input>, wait: Duration, began: Instant) -> Flow {
+        let until = Instant::now() + wait;
+        loop {
+            match input.recv_deadline(until) {
+                Ok(Input::Close) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
+                Ok(i) => self.held.push_back(i),
+                Err(RecvTimeoutError::Timeout) => break,
+            }
+        }
+        if began.elapsed() > STALE_SPEECH {
+            self.held.retain(|i| !matches!(i, Input::Audio(..)));
+        }
+        Flow::Continue
     }
 
     /// Switch to a newly opened connection.
@@ -583,7 +638,7 @@ impl Session {
         // Coalesce consecutive audio chunks into one message.
         let mut pcm: Vec<i16> = Vec::new();
         loop {
-            match input.try_recv() {
+            match self.held.pop_front().map_or_else(|| input.try_recv(), Ok) {
                 Ok(Input::Audio(samples, rate)) => {
                     let to = self.proto.input_rate();
                     let r = match &mut self.resampler {
@@ -1188,6 +1243,123 @@ mod tests {
             }
         }
         tx.send(Input::Close).unwrap();
+        server.join().unwrap();
+    }
+
+    /// A stand-in whose session can be resumed, and whose address changes
+    /// with each connection: a port nobody listens on is a network that is
+    /// away.
+    struct Roaming {
+        ports: std::collections::VecDeque<u16>,
+        at: std::cell::Cell<usize>,
+        resumable: bool,
+    }
+
+    impl Protocol for Roaming {
+        fn name(&self) -> &'static str {
+            "roaming"
+        }
+        fn request(&self) -> Result<Request> {
+            use tungstenite::client::IntoClientRequest;
+            let i = self.at.replace(self.at.get() + 1).min(self.ports.len() - 1);
+            Ok(format!("ws://127.0.0.1:{}/", self.ports[i]).into_client_request()?)
+        }
+        fn setup(&mut self) -> Vec<String> {
+            vec![if self.resumable { "resume" } else { "fresh" }.into()]
+        }
+        fn input_rate(&self) -> u32 {
+            16_000
+        }
+        fn max_fps(&self) -> f32 {
+            1.0
+        }
+        fn audio(&mut self, pcm: &[i16]) -> String {
+            format!("audio {}", pcm.len())
+        }
+        fn encode(&mut self, input: Input) -> Vec<String> {
+            match input {
+                Input::Text(t) => vec![format!("text {t}")],
+                _ => Vec::new(),
+            }
+        }
+        fn decode(&mut self, text: &str) -> Vec<Event> {
+            match text {
+                "ready" => vec![Event::Ready],
+                t => vec![Event::Out(Output::ModelTranscript { text: t.into(), done: false })],
+            }
+        }
+        fn can_resume(&self) -> bool {
+            self.resumable
+        }
+        fn forget_resumption(&mut self) {
+            self.resumable = false;
+        }
+    }
+
+    /// A port that refuses connections: bound once, so nothing else has it.
+    fn dead_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn roaming(ports: &[u16]) -> Box<Roaming> {
+        Box::new(Roaming { ports: ports.iter().copied().collect(), at: Default::default(), resumable: true })
+    }
+
+    /// A network that was away for a moment does not cost the call its
+    /// memory: the session is resumed once it is back, and what was typed
+    /// meanwhile arrives.
+    #[test]
+    fn a_network_that_comes_back_resumes_the_same_session() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut ws = tungstenite::accept(tcp).unwrap();
+                let setup = ws.read().unwrap().into_text().unwrap().to_string();
+                ws.send(Message::text("ready")).unwrap();
+                (ws, setup)
+            };
+            let (mut first, _) = accept();
+            busy_close(&mut first);
+            let (mut second, setup) = accept();
+            let t = second.read().unwrap().into_text().unwrap().to_string();
+            second.send(Message::text(format!("{setup}: {t}"))).unwrap();
+            let _ = second.read();
+        });
+        let away = dead_port();
+        // Two more tries than there are fixed waits.
+        let ports = [port, away, away, away, away, away, port];
+        let (tx, rx) = start(roaming(&ports), 1.0).unwrap();
+        assert_eq!(rx.recv().unwrap(), Output::Ready);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Offline);
+        tx.send(Input::Text("still there?".into())).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Output::ModelTranscript { text: "resume: text still there?".into(), done: false }
+        );
+        tx.send(Input::Close).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hanging_up_ends_the_wait_for_the_network() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let _ = ws.read().unwrap();
+            ws.send(Message::text("ready")).unwrap();
+            busy_close(&mut ws);
+        });
+        let (tx, rx) = start(roaming(&[port, dead_port()]), 1.0).unwrap();
+        assert_eq!(rx.recv().unwrap(), Output::Ready);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Offline);
+        let asked = Instant::now();
+        tx.send(Input::Close).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Output::Closed);
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
         server.join().unwrap();
     }
 

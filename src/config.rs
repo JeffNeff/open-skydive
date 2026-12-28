@@ -687,6 +687,10 @@ pub struct RealtimeConfig {
     /// a click calls again.
     #[serde(default)]
     pub redial: u32,
+    /// A live call in which nothing was said or done for this many minutes
+    /// hangs up by itself: an open call sends the microphone and the screen
+    /// all the while. 0: it stays open until the user hangs up.
+    pub idle_minutes: u32,
 }
 
 impl Default for RealtimeConfig {
@@ -706,6 +710,7 @@ impl Default for RealtimeConfig {
             vocabulary: Vec::new(),
             hear_app_names: false,
             redial: 0,
+            idle_minutes: 30,
         }
     }
 }

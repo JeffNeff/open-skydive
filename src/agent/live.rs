@@ -18,9 +18,39 @@ use std::time::{Duration, Instant};
 enum CallEnd {
     /// The user hung up (turned the microphone off) or the app is closing.
     HungUp,
+    /// Nothing was said or done for this many minutes
+    /// (`realtime.idle_minutes`).
+    Idle(u32),
     /// It could not start, or it dropped: the reason, for the user.
     Failed(String),
 }
+
+/// A request goes on by itself on a fresh session only when the call was
+/// alive this recently. In a call left open over night every hourly
+/// reconnect sent the evening's request again, and the model pressed keys
+/// for it with nobody there.
+const CARRY_ON: Duration = Duration::from_secs(120);
+
+/// When something last happened in a call: the user spoke or typed, or the
+/// model spoke or acted.
+struct Life(Instant);
+
+impl Life {
+    fn sign(&mut self, now: Instant) {
+        self.0 = now;
+    }
+
+    /// Whether what was under way may go on without the user asking again.
+    fn carries_on(&self, now: Instant) -> bool {
+        now.duration_since(self.0) < CARRY_ON
+    }
+
+    /// Whether the call was silent for `minutes` (0: no limit).
+    fn idle(&self, minutes: u32, now: Instant) -> bool {
+        minutes > 0 && now.duration_since(self.0) >= Duration::from_secs(u64::from(minutes) * 60)
+    }
+}
+
 impl Agent {
     pub(super) fn live(&mut self) {
         // Calls made again in a row after a drop (`realtime.redial`).
@@ -31,7 +61,19 @@ impl Agent {
             let end = self.call();
             self.hangup = false;
             self.shared.stop.store(false, Ordering::SeqCst);
-            let CallEnd::Failed(why) = end else { return };
+            let why = match end {
+                CallEnd::HungUp => return,
+                CallEnd::Idle(minutes) => {
+                    self.live_notice(
+                        format!(
+                            "The live call ended: nothing was said or done for {minutes} minutes. The microphone is off; click it to call again."
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                CallEnd::Failed(why) => why,
+            };
             log::info!("live: call ended on its own: {why}");
             if began.elapsed() > REDIAL_FORGETS {
                 tries = 0;
@@ -233,6 +275,8 @@ impl Agent {
         // Stop was pressed mid-turn: drop the rest of that turn.
         let mut halted = false;
         let mut hung_up = false;
+        let mut idle = None;
+        let mut life = Life(Instant::now());
         let mut last_error: Option<String> = None;
         let mut stuck = StuckClicks::default();
         let mut reclick = Reclick::default();
@@ -269,6 +313,7 @@ impl Agent {
                     Ok(Output::Ready) => {}
                     Ok(Output::Audio(pcm, rate)) => {
                         turn_open = true;
+                        life.sign(Instant::now());
                         if self.shared.stop_requested() {
                         glide.stop();
                         self.halt(player.as_ref(), true, &mut halted);
@@ -300,8 +345,11 @@ impl Agent {
                         self.shared.set_status(Status::Listening);
                     }
                     Ok(Output::UserTranscript { text, done }) => {
-                        if !text.trim().is_empty() && glide.stop() {
-                            log::info!("live: stopped scrolling: the user spoke");
+                        if !text.trim().is_empty() {
+                            life.sign(Instant::now());
+                            if glide.stop() {
+                                log::info!("live: stopped scrolling: the user spoke");
+                            }
                         }
                         if done {
                             user_text = text;
@@ -364,6 +412,7 @@ impl Agent {
                     }
                     Ok(Output::ToolCall(call)) => {
                         log::info!("live: tool call {} {}", call.name, call.args);
+                        life.sign(Instant::now());
                         if realtime::take_cancelled(&call.id) {
                             log::info!("live: skipped {}: the model cancelled it", call.name);
                             continue 'session;
@@ -773,6 +822,8 @@ impl Agent {
                             wrapup.done();
                         }
                         let _ = tx.send(Input::ToolResult { call_id: call.id.clone(), name: call.name.clone(), output });
+                        // A review card or a long wait may have taken a while.
+                        life.sign(Instant::now());
                         if !matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
                             self.shared.set_status(Status::Listening);
                         }
@@ -788,7 +839,11 @@ impl Agent {
                         batch_jumped = false;
                         halted = false;
                         muted_since = None;
-                        match desk.resume().filter(|_| !done_reported) {
+                        let fresh = life.carries_on(Instant::now());
+                        if !fresh {
+                            log::info!("live: the last request is old: not carried on");
+                        }
+                        match desk.resume().filter(|_| fresh && !done_reported) {
                             Some(text) => {
                                 log::info!("live: carrying on with the request on the fresh session");
                                 self.shared.push_feed(FeedKind::System, "Live call reconnected; carrying on.");
@@ -798,6 +853,10 @@ impl Agent {
                                 .shared
                                 .push_feed(FeedKind::System, "Live call reconnected. Say again what you need."),
                         }
+                    }
+                    Ok(Output::Offline) => {
+                        log::info!("live: the network is away; waiting for it");
+                        self.shared.push_feed(FeedKind::System, "The network is gone. The call goes on when it is back.");
                     }
                     Ok(Output::PictureWanted) => {
                         // One sent again a moment ago may not be in this
@@ -849,6 +908,7 @@ impl Agent {
                         break 'session;
                     }
                     Ok(super::AgentCmd::Message(t)) | Ok(super::AgentCmd::Chat(t)) => {
+                        life.sign(Instant::now());
                         halted = false;
                         wrapup.user();
                         self.repeats.user_asked(&t);
@@ -869,6 +929,15 @@ impl Agent {
                     Ok(_) => {}
                 },
                 recv(ticker) -> _ => {
+                    let minutes = self.shared.config.read().realtime.idle_minutes;
+                    if life.idle(minutes, Instant::now()) {
+                        log::info!("live: nothing was said or done for {minutes} minutes: hanging up");
+                        idle = Some(minutes);
+                        break 'session;
+                    }
+                    if let Some(refused) = crate::decider::take_refusal() {
+                        self.shared.notice(refused);
+                    }
                     // The user talked over the model (heard on this Mac).
                     if crate::speech::take_live_barge() {
                         log::info!("live: user barged in, cutting the model's voice");
@@ -955,6 +1024,8 @@ impl Agent {
         self.shared.set_status(Status::Idle);
         if hung_up {
             CallEnd::HungUp
+        } else if let Some(minutes) = idle {
+            CallEnd::Idle(minutes)
         } else {
             CallEnd::Failed(last_error.map_or_else(|| "the connection closed".into(), |e| drop_reason(&e)))
         }
@@ -1810,6 +1881,23 @@ in another language.";
 #[cfg(test)]
 mod tests {
     use super::StuckClicks;
+
+    /// A call left open over night: each hourly reconnect sent the
+    /// evening's request again, and the model pressed Enter for it.
+    #[test]
+    fn an_old_request_is_not_carried_on_and_a_silent_call_ends() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let min = |m: u64| t + Duration::from_secs(m * 60);
+        let mut life = super::Life(t);
+        assert!(life.carries_on(t + Duration::from_secs(20)), "a drop in the middle of a task");
+        assert!(!life.carries_on(min(57)));
+        assert!(!life.idle(30, min(29)));
+        assert!(life.idle(30, min(30)));
+        assert!(!life.idle(0, min(600)), "0 is no limit");
+        life.sign(min(29));
+        assert!(!life.idle(30, min(58)));
+    }
 
     #[test]
     fn the_prompt_names_the_calls_language_when_it_is_not_english() {

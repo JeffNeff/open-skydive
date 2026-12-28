@@ -545,6 +545,10 @@ impl SettingsPage {
                 ui.checkbox(&mut r.speak, "Play the model's voice")
                     .on_hover_text("Off: the call is silent, and what the model says shows as captions on the screen. The next call follows this.");
             });
+            row(ui, pal, "Silent call", |ui| {
+                ui.add(egui::Slider::new(&mut r.idle_minutes, 0..=240).suffix(" min"))
+                    .on_hover_text("Hang up when nothing was said or done for this long. An open call sends the microphone and the screen all the while. 0: never.");
+            });
             let env = r.api_key_env.clone().unwrap_or_else(|| match r.provider {
                 RealtimeProvider::Gemini => "GEMINI_API_KEY".into(),
                 RealtimeProvider::OpenAi => "OPENAI_API_KEY".into(),

@@ -303,21 +303,61 @@ fn client(timeout: Duration) -> &'static reqwest::blocking::Client {
     })
 }
 
+/// A key the decider's server refused. It is not asked with that key again:
+/// each try only makes a click wait. Another key is tried at once.
+#[derive(Default)]
+struct Refused {
+    key: Option<String>,
+    /// What to tell the user, until it was told.
+    note: Option<String>,
+}
+
+impl Refused {
+    fn is(&self, key: &str) -> bool {
+        self.key.as_deref() == Some(key)
+    }
+
+    /// The server answered `status` to `key`.
+    fn answered(&mut self, key: &str, status: u16) {
+        if matches!(status, 401 | 403) {
+            if !self.is(key) {
+                self.key = Some(key.to_string());
+                self.note = Some(format!(
+                    "The decider's key was refused ({status}). Clicks go on without it. Paste a new key in Settings."
+                ));
+            }
+        } else if self.is(key) {
+            *self = Self::default();
+        }
+    }
+}
+
+static REFUSED: parking_lot::Mutex<Refused> = parking_lot::Mutex::new(Refused { key: None, note: None });
+
+/// That the decider's key was refused, once, for a notice.
+pub fn take_refusal() -> Option<String> {
+    REFUSED.lock().note.take()
+}
+
 /// Send a request; None (logged) on any failure.
 fn ask(cfg: &DeciderConfig, body: &Value) -> Option<Value> {
     let key = cfg.api_key()?;
+    if REFUSED.lock().is(&key) {
+        return None;
+    }
     let t = Instant::now();
     let url = format!("{}{}", cfg.base_url.trim_end_matches('/'), cfg.path);
     let mut req = client(Duration::from_millis(cfg.timeout_ms))
         .post(url)
         .timeout(Duration::from_millis(cfg.timeout_ms))
-        .bearer_auth(key);
+        .bearer_auth(&key);
     if body.get("assets").is_some() {
         req = req.header(IMAGES_HEADER, "true");
     }
     let res = req
         .json(body)
         .send()
+        .inspect(|r| REFUSED.lock().answered(&key, r.status().as_u16()))
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json::<Value>());
     match res {
@@ -343,11 +383,12 @@ pub fn ping(cfg: &DeciderConfig) -> Result<Duration, String> {
     let r = client(Duration::from_millis(cfg.timeout_ms))
         .post(url)
         .timeout(Duration::from_secs(10))
-        .bearer_auth(key)
+        .bearer_auth(&key)
         .json(&body)
         .send()
         .map_err(|e| e.to_string())?;
     let status = r.status();
+    REFUSED.lock().answered(&key, status.as_u16());
     let v: Value = r.json().map_err(|e| format!("{status}: {e}"))?;
     if !status.is_success() {
         let msg = v.get("error").map(|e| e.to_string()).unwrap_or_else(|| v.to_string());
@@ -636,6 +677,21 @@ pub fn done_call(p: Option<f64>) -> DoneCall {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_key_is_told_once_and_not_used_again() {
+        let mut r = Refused::default();
+        r.answered("old", 500);
+        assert!(!r.is("old"), "a server error is no refusal");
+        r.answered("old", 401);
+        assert!(r.is("old") && !r.is("new"));
+        assert!(r.note.take().is_some_and(|n| n.contains("401") && !n.contains("old")));
+        r.answered("old", 401);
+        assert_eq!(r.note, None, "told once");
+        // The key works again: the settings page's check reached the server.
+        r.answered("old", 200);
+        assert!(!r.is("old"));
+    }
+
     #[test]
     fn no_blind_aim_when_the_target_is_not_seen() {
         let a = Answer { pick: Some((Pick::Aim, 0.88)), visible: Some(0.1), found: None };
