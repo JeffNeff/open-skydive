@@ -393,13 +393,42 @@ pub fn intern(s: String) -> &'static str {
 }
 
 /// `server__tool`, limited to the characters and length every API accepts.
+/// A name cut to fit keeps a short hash of the whole name, so two long names
+/// that share their first characters stay apart.
 pub fn exposed_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
     };
-    let mut n = format!("{}__{}", clean(server), clean(tool));
-    n.truncate(64);
-    n
+    let n = format!("{}__{}", clean(server), clean(tool));
+    if n.len() <= 64 {
+        return n;
+    }
+    // 55 characters, an underscore and 8 hex digits: 64 in all.
+    format!("{}_{:08x}", &n[..55], fnv1a(&format!("{server}\0{tool}")))
+}
+
+/// 32-bit FNV-1a: the same hash in every run, unlike `DefaultHasher`, so a
+/// name the model learned stays the same after a restart.
+fn fnv1a(s: &str) -> u32 {
+    s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+/// `base`, or `base` with a numbered suffix when `seen` has it already. Two
+/// tools of one server whose names clean to the same text would otherwise
+/// share a name, and `call` would run whichever came first.
+fn unique_name(base: String, seen: &mut HashSet<String>) -> String {
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for k in 2u32.. {
+        let suffix = format!("_{k}");
+        let cut = base.len().min(64 - suffix.len());
+        let candidate = format!("{}{suffix}", &base[..cut]);
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("the suffix counter runs out long after any tool list")
 }
 
 fn connect(cfg: &McpServerConfig) -> Result<(Client, Vec<McpTool>)> {
@@ -427,6 +456,7 @@ fn connect(cfg: &McpServerConfig) -> Result<(Client, Vec<McpTool>)> {
     client.notify("notifications/initialized", json!({}))?;
 
     let mut tools = Vec::new();
+    let mut seen = HashSet::new();
     let mut cursor: Option<String> = None;
     for _ in 0..20 {
         let params = match &cursor {
@@ -448,7 +478,7 @@ fn connect(cfg: &McpServerConfig) -> Result<(Client, Vec<McpTool>)> {
             tools.push(McpTool {
                 server: cfg.name.clone(),
                 name: name.to_string(),
-                exposed: intern(exposed_name(&cfg.name, name)),
+                exposed: intern(unique_name(exposed_name(&cfg.name, name), &mut seen)),
                 description: t
                     .get("description")
                     .and_then(Value::as_str)
@@ -826,6 +856,32 @@ mod tests {
     fn exposed_names_are_api_safe() {
         assert_eq!(exposed_name("my server", "browser.navigate"), "my_server__browser_navigate");
         assert!(exposed_name(&"a".repeat(50), &"b".repeat(50)).len() <= 64);
+    }
+
+    #[test]
+    fn long_names_that_share_a_start_stay_apart() {
+        let shared = "x".repeat(80);
+        let a = exposed_name("srv", &format!("{shared}_first"));
+        let b = exposed_name("srv", &format!("{shared}_second"));
+        assert_ne!(a, b, "both were cut to the same 64 characters before");
+        assert!(a.len() <= 64 && b.len() <= 64);
+        assert_eq!(a, exposed_name("srv", &format!("{shared}_first")), "the same tool keeps its name");
+    }
+
+    #[test]
+    fn tools_whose_names_clean_to_the_same_text_get_different_names() {
+        let mut seen = HashSet::new();
+        let first = unique_name(exposed_name("srv", "a.b"), &mut seen);
+        let second = unique_name(exposed_name("srv", "a b"), &mut seen);
+        let third = unique_name(exposed_name("srv", "a_b"), &mut seen);
+        assert_eq!(first, "srv__a_b");
+        assert_eq!(second, "srv__a_b_2");
+        assert_eq!(third, "srv__a_b_3");
+        let long = "y".repeat(70);
+        let mut seen = HashSet::new();
+        let x = unique_name(exposed_name("s", &long), &mut seen);
+        let y = unique_name(exposed_name("s", &long), &mut seen);
+        assert!(y.len() <= 64 && y != x);
     }
 
     #[test]
