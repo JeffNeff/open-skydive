@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod live;
+mod window;
 #[cfg(target_os = "linux")]
 mod linux_apps;
 
@@ -104,6 +105,32 @@ pub struct Agent {
     /// click on it soon after means the press didn't take, so it gets a
     /// real pointer click.
     last_press: Option<(ax::Element, Instant)>,
+    /// With a pointer of its own: the app the agent works in, and the count
+    /// of clicks and keys after its last step (see `beside`).
+    work_app: Option<(i32, String)>,
+    presses: Option<u32>,
+    /// Whether that step could bring another app to the front.
+    opens: bool,
+    /// The part of the screen the last frame showed, when it was one window.
+    frame_area: Option<crate::behind::Rect>,
+    /// Something was opened since that frame: its coordinates are old.
+    view_changed: bool,
+    /// The windows worked in behind the user's, the last one last.
+    had: Vec<(crate::behind::Work, u32)>,
+    /// This task goes on in front: an app didn't react behind.
+    front_only: bool,
+    /// The last step clicked or typed, and how many such steps in a row
+    /// changed nothing.
+    acted: bool,
+    unmoved: u32,
+    /// The window whose text of the user's it was told about.
+    warned: Option<u32>,
+    warned_close: Option<i32>,
+    /// The app of the window worked in last, until it is left on purpose:
+    /// with no window worked in, that one is closed.
+    closed: Option<String>,
+    /// Keeps the front with the user during a step.
+    kept: Option<crate::behind::FrontKept>,
     /// Where the last click landed (screen points).
     last_clicked: Option<(i32, i32)>,
     /// Recent clicks that changed nothing, where they landed.
@@ -119,6 +146,8 @@ pub struct Agent {
     frame_size: (u32, u32),
     last_turn_at: Instant,
     last_input_at: Option<Instant>,
+    /// The screen just before that input.
+    before_input: Option<crate::capture::Frame>,
     /// Native tool calling failed on this server: use Hermes tags instead.
     force_hermes: bool,
     /// Re-sending a turn after a protocol switch: don't echo the user's
@@ -259,6 +288,19 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 pending: Vec::new(),
                 last_via: None,
                 last_press: None,
+                work_app: None,
+                presses: None,
+                opens: true,
+                frame_area: None,
+                view_changed: false,
+                had: Vec::new(),
+                front_only: false,
+                acted: false,
+                unmoved: 0,
+                kept: None,
+                warned: None,
+                warned_close: None,
+                closed: None,
                 last_clicked: None,
                 dead_spots: Vec::new(),
                 last_instant: None,
@@ -270,6 +312,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 frame_size: (1, 1),
                 last_turn_at: Instant::now(),
                 last_input_at: None,
+                before_input: None,
                 force_hermes: false,
                 replaying: false,
                 replied: false,
@@ -296,7 +339,7 @@ fn model_key(m: &ModelConfig, hermes: bool) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     m.api_key.hash(&mut h);
     format!(
-        "{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:x}|{}|{}|{}|{:?}",
+        "{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:x}|{}|{}|{}|{:?}|{:?}",
         m.provider,
         m.base_url,
         m.name,
@@ -309,7 +352,8 @@ fn model_key(m: &ModelConfig, hermes: bool) -> String {
         m.temperature,
         m.timeout_secs,
         m.vision,
-        m.coordinate_space
+        m.coordinate_space,
+        m.thinking
     )
 }
 
@@ -349,7 +393,9 @@ impl Agent {
         if !crate::apps::same_app(&front, "Open Skydive") {
             return Ok(());
         }
-        let Some(app) = crate::apps::behind_us() else {
+        // The app behind may be one the user went to, not the agent's.
+        let own = self.work_app.as_ref().filter(|_| self.shared.own_cursor()).map(|(_, name)| name.clone());
+        let Some(app) = own.or_else(crate::apps::behind_us) else {
             log::warn!("focus: Open Skydive is in front and no other app is open; nothing typed");
             anyhow::bail!("refused: Open Skydive's own window is in front and no other app is open to type into");
         };
@@ -362,6 +408,91 @@ impl Agent {
         }
         log::info!("focus: brought {app} back in front of Open Skydive before typing ({} ms)", started.elapsed().as_millis());
         Ok(())
+    }
+
+    /// With a pointer of its own the user may go on working. When they are in
+    /// another app than the agent's, wait until they come back or pause, then
+    /// bring the agent's app to the front. The user's app, if it waited.
+    fn make_way(&mut self) -> Result<Option<String>> {
+        use crate::beside::{idle, presses, whose, Front, PAUSED};
+        if !self.shared.own_cursor() {
+            return Ok(None);
+        }
+        if let Some(work) = crate::behind::work() {
+            return self.wait_for_app(&work);
+        }
+        let Some(front) = crate::apps::front_pid() else { return Ok(None) };
+        let touched = self.presses.is_some_and(|n| n != presses());
+        let work = self.work_app.as_ref().map(|(pid, _)| *pid);
+        match whose(front, std::process::id() as i32, work, touched, self.opens) {
+            Front::Same => return Ok(None),
+            Front::Moved => {
+                self.work_app = crate::apps::front().map(|name| (front, name));
+                return Ok(None);
+            }
+            Front::User => {}
+        }
+        let Some((pid, name)) = self.work_app.clone() else { return Ok(None) };
+        let theirs = crate::apps::front().unwrap_or_else(|| "another app".into());
+        log::info!("beside: the user is in {theirs}; waiting to go on in {name}");
+        self.shared.set_status(Status::Acting(format!("Waiting while you use {theirs}")));
+        loop {
+            if self.shared.stop_requested() {
+                return Err(Interrupted.into());
+            }
+            // Something new to read, or they came back by themselves.
+            if !self.rx.is_empty() || crate::apps::front_pid() == Some(pid) {
+                break;
+            }
+            if idle() >= PAUSED {
+                log::info!("beside: the user has paused; bringing {name} back");
+                if let Err(e) = open_app(&name) {
+                    log::warn!("beside: could not bring {name} back: {e:#}");
+                }
+                crate::apps::wait_front(&name, Duration::from_millis(1500));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.presses = Some(presses());
+        self.last_input_at = Some(Instant::now());
+        self.shared.set_status(Status::Thinking);
+        Ok(Some(theirs))
+    }
+
+    /// Whether the user clicked or typed since the agent's last step. The
+    /// text cursor may then be somewhere else, even in the same app.
+    fn user_touched(&mut self) -> bool {
+        let now = crate::beside::presses();
+        let touched = self.shared.own_cursor() && self.presses.is_some_and(|n| n != now);
+        self.presses = Some(now);
+        // What they do in other apps doesn't move the cursor in this one.
+        if let Some(work) = crate::behind::work() {
+            return touched && crate::apps::users_front_pid() == Some(work.pid);
+        }
+        touched
+    }
+
+    /// Type where the agent works and nowhere else. A sentence for the model
+    /// when the user took the keyboard away before it was all typed.
+    fn type_beside(&mut self, text: &str) -> Result<Option<String>> {
+        if let Some(work) = crate::behind::work() {
+            return self.type_behind(&work, text);
+        }
+        let Some((app, name)) = self.work_app.clone().filter(|_| self.shared.own_cursor()) else {
+            self.ctl_mut()?.type_text(text)?;
+            return Ok(None);
+        };
+        let done = self.ctl_mut()?.type_into(text, app)?;
+        let all = text.chars().count();
+        if done >= all {
+            return Ok(None);
+        }
+        log::info!("beside: stopped typing after {done} of {all} characters: the user went elsewhere");
+        Ok(Some(format!(
+            "stopped: the user clicked somewhere while this was typing, so only the first {done} of {all} characters \
+             were typed into {name}. Look at the newest frame, click into the field again, and type only what is missing."
+        )))
     }
 
     /// Run `text` at once if it is an instant command ("scroll down",
@@ -457,6 +588,7 @@ impl Agent {
     }
 
     fn reset(&mut self) {
+        self.had.clear();
         self.history.clear();
         self.pending.clear();
         self.force_hermes = false;
@@ -667,6 +799,16 @@ impl Agent {
         self.last_turn_at = started - Duration::from_secs(2);
         self.last_input_at = None;
         self.replied = false;
+        self.work_app = None;
+        self.presses = None;
+        self.opens = true;
+        crate::behind::set_work(None);
+        self.front_only = false;
+        self.acted = false;
+        self.unmoved = 0;
+        self.warned = None;
+        self.warned_close = None;
+        self.closed = None;
 
         let outcome = self.turns(&cfg, started);
         if let Err(e) = outcome {
@@ -679,6 +821,7 @@ impl Agent {
             self.log("system", "stopped by user");
             crate::speech::stop();
         }
+        crate::behind::set_work(None);
         *self.shared.last_task_end.lock() = Some(Instant::now());
         self.shared.running.store(false, Ordering::SeqCst);
         self.shared.stop.store(false, Ordering::SeqCst);
@@ -698,6 +841,8 @@ impl Agent {
         // Empty replies asked again in this task, and the note for the next turn.
         let mut empty_replies = 0u32;
         let mut nudge: Option<&str> = None;
+        // Where it clicked in this task, to notice when it is stuck on a spot.
+        let mut clicks = Clicks::default();
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
             self.drain_commands();
@@ -708,12 +853,33 @@ impl Agent {
                 return Ok(());
             }
 
+            // Behind the user's windows there is nothing to make way for until
+            // a window is picked.
+            if (!self.behind() || crate::behind::work().is_some()) && self.make_way().is_err() {
+                return Ok(());
+            }
+
             // Fresh frames: after input, wait until the screen has reacted
             // and settled (returns as soon as it has).
             let fastest = cfg.behavior.speed == crate::config::SpeedTier::Fastest;
             if let Some(t) = self.last_input_at {
                 let max = if fastest { 700 } else { 1500 };
-                self.feed.wait_settled(t, Duration::from_millis(max));
+                if fastest {
+                    self.feed.wait_settled(t, Duration::from_millis(max));
+                } else {
+                    self.feed.wait_reacted(self.before_input.as_ref(), t, Duration::from_millis(max));
+                }
+            }
+            if self.behind() {
+                self.feed.wait_for_view(Duration::from_secs(3));
+                if self.never_reacts() {
+                    self.go_in_front("three steps changed nothing");
+                    if self.make_way().is_err() {
+                        return Ok(());
+                    }
+                    self.feed.wait_for_view(Duration::from_secs(3));
+                    nudge = Some(window::IN_FRONT_NOW);
+                }
             }
             let n = if fastest { 1 } else { cfg.capture.frames_per_turn.max(1) };
             let frames = self.feed.frames_since(self.last_turn_at, n);
@@ -733,6 +899,8 @@ impl Agent {
             };
             let last = frames.last().cloned().expect("non-empty");
             self.frame_size = (last.width, last.height);
+            self.frame_area = last.area;
+            self.view_changed = false;
 
             // Compose the turn's user message.
             let mut parts = Vec::new();
@@ -757,10 +925,7 @@ impl Agent {
                 self.log("screen", &desc);
                 parts.push(Part::Text(format!("Screen description (from the live feed):\n{desc}")));
             } else {
-                parts.push(Part::Text(format!(
-                    "Live screen feed, {} frame(s), oldest first:",
-                    frames.len()
-                )));
+                parts.push(Part::Text(self.picture_line(&frames)));
                 let now = Instant::now();
                 for f in &frames {
                     let age = now.duration_since(f.at).as_secs_f32();
@@ -779,6 +944,11 @@ impl Agent {
             let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes);
             system.push_str(&extensions_prompt(&active_skills, false));
             let mut specs = tools::specs();
+            if self.behind() {
+                system.push_str(window::RULES);
+                specs.extend(tools::window_specs());
+            }
+            tools::name_coordinates(&mut specs, self.coord_space);
             specs.extend(extension_specs(&active_skills));
             self.shared.set_status(Status::Thinking);
 
@@ -825,6 +995,10 @@ impl Agent {
                 });
             }
             self.trim_history();
+            if let Some(note) = clicks.note(executed.iter().filter(|(_, result)| !left_undone(result)).map(|(c, _)| c)) {
+                log::info!("clicked the same spot again; asking the model to look again");
+                nudge = Some(note);
+            }
 
             self.drain_commands();
             if ask_again_after_empty(&Reply {
@@ -1132,6 +1306,11 @@ impl Agent {
     }
 }
 
+/// The middle of a part of the screen.
+fn middle_of((x, y, w, h): crate::behind::Rect) -> (f64, f64) {
+    (x + w / 2.0, y + h / 2.0)
+}
+
 /// Which browser a page opens in. The one in front wins unless the user
 /// named another: the model otherwise picks one itself (it switched a user
 /// from Chrome to Brave mid-task, copying the example in the tool spec).
@@ -1162,14 +1341,20 @@ fn instructions(
             "windows" => "Windows (use ctrl / win for shortcuts)",
             _ => "Linux (use ctrl for shortcuts)",
         };
+        // A model that answers in 0-1000 must not be told sizes in pixels as
+        // well: Qwen then mixed the two, x in 0-1000 and y in pixels, and
+        // clicked above everything it aimed at.
+        let relative = space == CoordinateSpace::Normalized1000 && !live;
+        let pixels = if relative { String::new() } else { format!(" ({w}x{h} pixels)") };
+        let display = if relative { String::new() } else { format!(", main display {sw}x{sh} points") };
         let see = if text_only {
             "You cannot see images: each turn includes a precise text description of the live \
              screen with element coordinates. Use those coordinates as given."
                 .to_string()
         } else {
             format!(
-                "Each turn you receive the newest frames of a live video feed of the screen \
-                 ({w}x{h} pixels), oldest first. The last frame is the screen right now; \
+                "Each turn you receive the newest frames of a live video feed of the screen\
+                 {pixels}, oldest first. The last frame is the screen right now; \
                  earlier frames show how it changed (loading, animations, your last actions)."
             )
         };
@@ -1209,7 +1394,7 @@ fn instructions(
             "You are Open Skydive, an assistant that operates this computer for the user in real \
              time. You see the screen and act with the mouse and keyboard while the user watches, \
              and the user can talk to you, correct you or redirect you at any moment.\n\n\
-             Computer: {os_name}, main display {sw}x{sh} points.\n{see}\n{coords}\n\n\
+             Computer: {os_name}{display}.\n{see}\n{coords}\n\n\
              How to work:\n\
              - Be fast. When confident, do several actions in one turn (e.g. click a field, \
                type, press enter) instead of one per turn. Prefer keyboard shortcuts, open_app \
@@ -1338,9 +1523,9 @@ impl Agent {
             labels = ax::board_labels();
         }
         let (x, y) = ax::board_point(&labels, square)?;
-        let (w, h) = self.display();
+        let (left, top, w, h) = self.display();
         log::info!("board: {} labels in {:?}", labels.len(), t.elapsed());
-        (x >= 0.0 && y >= 0.0 && x < w && y < h).then_some((x.round() as i32, y.round() as i32))
+        (x >= left && y >= top && x < left + w && y < top + h).then_some((x.round() as i32, y.round() as i32))
     }
 
     /// The main display's size in points: all the model sees and acts on.
@@ -1385,17 +1570,25 @@ impl Agent {
         let (sx, sy) = (cx.round() as i32, cy.round() as i32);
         log::info!("click: pressing {} did nothing; clicking it with the pointer at ({sx}, {sy})", e.describe());
         self.last_via = Some("pointer");
-        self.clear_way(sx, sy);
         self.ripple(sx, sy);
         self.last_clicked = Some((sx, sy));
-        let r = self.ctl_mut().and_then(|c| c.click(sx, sy, enigo::Button::Left, 1));
+        let r = self.pointer_click(sx, sy, enigo::Button::Left, 1);
         self.shared.agent_acted.store(true, Ordering::SeqCst);
         Some(r.map(|()| (sx, sy)))
     }
 
-    fn display(&self) -> (f64, f64) {
-        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        (w as f64, h as f64)
+    /// The part of the screen the model sees and acts on: the main display,
+    /// or the window it works in, wherever that is now.
+    fn display(&self) -> crate::behind::Rect {
+        let Some(seen) = self.frame_area else {
+            let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+            return (0.0, 0.0, w as f64, h as f64);
+        };
+        // Moved since the picture was taken, but still the same.
+        crate::behind::work()
+            .and_then(|w| w.view(&crate::behind::windows()))
+            .filter(|now| (now.2 - seen.2).abs() < 1.0 && (now.3 - seen.3).abs() < 1.0)
+            .unwrap_or(seen)
     }
 
     /// The element named `target` in the front window, for a click by name.
@@ -1411,7 +1604,7 @@ impl Agent {
             return None;
         }
         let display = self.display();
-        let middle = (display.0 / 2.0, display.1 / 2.0);
+        let middle = middle_of(display);
         let on_screen = |t: &str| -> Vec<ax::Element> {
             ax::labelled_near(middle, 0.0, t).into_iter().filter(|e| ax::on_display(e, display)).collect()
         };
@@ -1443,21 +1636,23 @@ impl Agent {
             Some(Err(_)) => return Err(false),
             None => {}
         }
-        let (w, h) = self.display();
+        let display = self.display();
         // A web page can say exactly where its control is, faster than
         // Accessibility.
+        // (It is asked about its front window, which may be the user's.)
         if self.shared.config.read().behavior.read_pages
+            && crate::behind::work().is_none()
             && let Some(app) = crate::apps::front()
                 .filter(|a| !crate::apps::same_app(a, "Open Skydive"))
                 .or_else(crate::apps::behind_us)
             && let Some(e) = crate::page::find(&app, target)
-            && ax::on_display(&e, (w, h))
+            && ax::on_display(&e, display)
         {
             return Ok(e);
         }
-        let middle = (w / 2.0, h / 2.0);
+        let middle = middle_of(display);
         let (here, away): (Vec<_>, Vec<_>) =
-            ax::labelled_near(middle, 0.0, target).into_iter().partition(|e| ax::on_display(e, (w, h)));
+            ax::labelled_near(middle, 0.0, target).into_iter().partition(|e| ax::on_display(e, display));
         // Same-named controls: the screen's middle says nothing about which
         // one is meant, so don't pick one here.
         let (_, named) = ax::best_named(target, &here);
@@ -1485,8 +1680,8 @@ impl Agent {
 
     /// Screen points back to the model's coordinates.
     fn screen_to_model(&self, sx: i32, sy: i32) -> (f64, f64) {
-        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
-        let (fx, fy) = (sx as f64 / w.max(1) as f64, sy as f64 / h.max(1) as f64);
+        let (x, y, w, h) = self.display();
+        let (fx, fy) = ((sx as f64 - x) / w.max(1.0), (sy as f64 - y) / h.max(1.0));
         match self.coord_space {
             CoordinateSpace::Normalized1000 => (fx * 1000.0, fy * 1000.0),
             CoordinateSpace::Image => (fx * self.frame_size.0 as f64, fy * self.frame_size.1 as f64),
@@ -1494,7 +1689,7 @@ impl Agent {
     }
 
     fn to_screen(&self, x: f64, y: f64) -> (i32, i32) {
-        let (sw, sh) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+        let (left, top, w, h) = self.display();
         let (fx, fy) = match self.coord_space {
             CoordinateSpace::Normalized1000 => (x / 1000.0, y / 1000.0),
             CoordinateSpace::Image => (
@@ -1503,8 +1698,8 @@ impl Agent {
             ),
         };
         (
-            (fx.clamp(0.0, 1.0) * sw as f64).round() as i32,
-            (fy.clamp(0.0, 1.0) * sh as f64).round() as i32,
+            (left + fx.clamp(0.0, 1.0) * w).round() as i32,
+            (top + fy.clamp(0.0, 1.0) * h).round() as i32,
         )
     }
 
@@ -1513,7 +1708,7 @@ impl Agent {
     fn sync_extensions(&self, cfg: &Config) {
         let hub = mcp::Hub::global();
         hub.sync(&cfg.mcp.servers);
-        hub.wait_ready(Duration::from_millis(1500));
+        hub.wait_ready(Duration::from_secs(4));
     }
 
     /// The `use_skill` call that is meant when the model calls a skill's
@@ -1901,6 +2096,13 @@ impl Agent {
         };
         let desc = planned.action.describe();
 
+        // First, as the checks below look at the app it is for.
+        if !guiding(&self.shared.config.read())
+            && let Some(msg) = self.choose_window(&planned.action)
+        {
+            return (msg, After::Continue);
+        }
+
         self.confirmed = false;
         let verdict = match guard::check(&planned) {
             Verdict::Allow => match self.field_verdict(&planned) {
@@ -2011,13 +2213,52 @@ impl Agent {
             return (guide_line(&planned.action, shown.as_deref()), After::Continue);
         }
 
+        // The mouse and keys act on what is in front: not on the user's app.
+        let hands_on = matches!(
+            planned.action,
+            Action::Click { .. } | Action::Move { .. } | Action::Drag { .. } | Action::Scroll { .. } | Action::Type { .. } | Action::Key { .. } | Action::Menu { .. }
+        );
+        if hands_on {
+            match self.make_way() {
+                Ok(None) => {}
+                Ok(Some(app)) => {
+                    self.repeats.forget_intent(&planned.action);
+                    return (
+                        format!(
+                            "not done: the user was using {app}, so this waited to keep out of their way. \
+                             Look at the newest frame and do this step again if it is still needed."
+                        ),
+                        After::Continue,
+                    );
+                }
+                Err(_) => return ("stopped by the user".into(), After::Interrupt),
+            }
+        }
+
+        if matches!(planned.action, Action::Type { .. } | Action::Key { .. }) && self.user_touched() {
+            self.repeats.forget_intent(&planned.action);
+            log::info!("beside: the user clicked or typed since the last step; not typing blind");
+            return (
+                "not done: the user clicked or typed something since your last step, so the text cursor may be \
+                 somewhere else. Look at the newest frame, click into the right field first, then do this again."
+                    .into(),
+                After::Continue,
+            );
+        }
+
         if planned.action.is_input() {
+            self.before_input = self.feed.latest();
             self.shared.set_status(Status::Acting(desc.clone()));
             self.shared.push_feed(FeedKind::Action, desc.clone());
             self.log("action", &format!("{desc} {}", call.args));
         }
 
+        self.keep_front(&planned.action);
         let result = self.perform(&planned.action);
+        if let Some(kept) = self.kept.take() {
+            kept.a_moment_longer();
+        }
+        self.acted = hands_on && !matches!(planned.action, Action::Move { .. });
         if result.is_err() {
             self.repeats.forget_intent(&planned.action);
             if let Some(key) = &repeat_key {
@@ -2039,6 +2280,13 @@ impl Agent {
         self.opened_terminal = opened;
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
+            if self.shared.own_cursor() {
+                self.presses = Some(crate::beside::presses_settled());
+                self.opens = !matches!(
+                    planned.action,
+                    Action::Type { .. } | Action::Scroll { .. } | Action::Move { .. } | Action::Drag { .. }
+                );
+            }
         }
         match result {
             Ok((text, after)) => {
@@ -2225,17 +2473,26 @@ impl Agent {
                                 self.shared.agent_acted.store(true, Ordering::SeqCst);
                                 self.last_press = Some((e.clone(), Instant::now()));
                                 self.last_via = Some("press");
+                                if self.shared.own_cursor() && crate::behind::work().is_none() {
+                                    self.shared.set_agent_pos(sx, sy);
+                                }
                                 return ok(&format!("{said} {PRESSED}"));
                             }
                             Err(why) => log::info!("click: background press of {} skipped ({why}); using the pointer", e.describe()),
                         }
                     }
                 }
-                self.last_via = Some("pointer");
-                self.clear_way(sx, sy);
                 self.ripple(sx, sy);
                 self.last_clicked = Some((sx, sy));
-                self.ctl_mut()?.click(sx, sy, button_from(button), *clicks)?;
+                if crate::behind::work().is_some() && ax::in_file_dialog() {
+                    if ax::focus_dialog_field((sx as f64, sy as f64)) {
+                        return ok(&said);
+                    }
+                    self.go_in_front("a file dialog needs a real click");
+                    return ok("not clicked yet: this file dialog comes to the front as soon as the user pauses. Click again in the next picture.");
+                }
+                self.last_via = Some("pointer");
+                self.pointer_click(sx, sy, button_from(button), *clicks)?;
                 ok(&said)
             }
             Action::Move { at, target } => {
@@ -2277,12 +2534,23 @@ impl Agent {
                     ax::Check::Wrong { under } => format!("ok; but the pointer is over {}, not \u{201c}{name}\u{201d}", under.describe()),
                     ax::Check::Unknown => "ok".into(),
                 };
-                self.ctl_mut()?.move_to(sx, sy)?;
+                match crate::behind::work() {
+                    Some(work) => {
+                        self.point_at(sx, sy);
+                        crate::behind::hover(&work, (sx as f64, sy as f64))?;
+                    }
+                    None => self.ctl_mut()?.move_to(sx, sy)?,
+                }
                 ok(&said)
             }
             Action::Drag { x1, y1, x2, y2 } => {
                 let a = self.to_screen(*x1, *y1);
                 let b = self.to_screen(*x2, *y2);
+                if let Some(work) = crate::behind::work() {
+                    self.point_at(b.0, b.1);
+                    crate::behind::drag(&work, (a.0 as f64, a.1 as f64), (b.0 as f64, b.1 as f64))?;
+                    return ok("ok");
+                }
                 self.clear_way(a.0, a.1);
                 self.clear_way(b.0, b.1);
                 self.ctl_mut()?.drag(a, b)?;
@@ -2290,6 +2558,11 @@ impl Agent {
             }
             Action::Scroll { x, y, dx, dy } => {
                 let (sx, sy) = self.to_screen(*x, *y);
+                if let Some(work) = crate::behind::work() {
+                    self.point_at(sx, sy);
+                    crate::behind::scroll(&work, (sx as f64, sy as f64), *dx, -*dy)?;
+                    return ok("ok");
+                }
                 self.clear_way(sx, sy);
                 // Model: dy > 0 = up. enigo: positive = down.
                 self.ctl_mut()?.scroll(sx, sy, *dx, -*dy)?;
@@ -2303,8 +2576,11 @@ impl Agent {
                     }
                     self.focus_for_keys()?;
                 }
-                self.ctl_mut()?.type_text(text)?;
+                let cut_short = self.type_beside(text)?;
                 self.typed_at = Some(Instant::now());
+                if let Some(msg) = cut_short {
+                    return ok(&msg);
+                }
                 ok(&typed_result(text))
             }
             Action::Key { combo } => {
@@ -2318,8 +2594,29 @@ impl Agent {
                     }
                     self.focus_for_keys()?;
                 }
+                // Return in the user's chat would send what they are writing.
+                if let Some((pid, name)) = self.work_app.as_ref().filter(|_| self.shared.own_cursor())
+                    && crate::behind::work().is_none()
+                    && crate::apps::front_pid() != Some(*pid)
+                {
+                    return ok(&format!("not done: {name} is no longer in front. Look at the newest frame first."));
+                }
                 let front = if quits { crate::apps::front() } else { None };
-                self.ctl_mut()?.key_combo(combo)?;
+                match crate::behind::work() {
+                    Some(_) if crate::behind::system_shortcut(combo) => {
+                        return ok(&format!(
+                            "not done: {combo} is a shortcut of the system and would change what the user sees. Use \
+                             open_app to go to another app."
+                        ));
+                    }
+                    Some(work) => {
+                        if let Some(said) = self.other_way(&work, combo) {
+                            return ok(&said);
+                        }
+                        crate::behind::press(&work, combo)?;
+                    }
+                    None => self.ctl_mut()?.key_combo(combo)?,
+                }
                 match front {
                     Some(app) => ok(&format!("ok; that quit {app}, the app in front. To quit a named app use quit_app.")),
                     None => ok("ok"),
@@ -2338,6 +2635,30 @@ impl Agent {
                 ok("ok")
             }
             Action::OpenApp { name: said } => {
+                if self.behind() {
+                    let names = crate::apps::installed();
+                    let name = if crate::apps::running_named(said).is_some() {
+                        said.clone()
+                    } else {
+                        crate::apps::resolve(&names, said).unwrap_or_else(|| said.clone())
+                    };
+                    match self.open_app_behind(&name) {
+                        Ok(Some(msg)) => {
+                            if crate::apps::is_browser(&name) {
+                                self.browser = Some(name);
+                            }
+                            return ok(&msg);
+                        }
+                        // No window came: open it the usual way, in front.
+                        Ok(None) => {
+                            if let Some(msg) = self.open_in_front_later(&name) {
+                                return ok(&msg);
+                            }
+                        }
+                        // No such app: the names near it are listed below.
+                        Err(e) => log::info!("behind: {name} did not open: {e:#}"),
+                    }
+                }
                 // What was said may not be what the app is called: speech
                 // turns "Rex" into "Reks". Open the app it sounds like, or
                 // say which names are near.
@@ -2366,7 +2687,14 @@ impl Agent {
                 if crate::apps::is_browser(name) {
                     self.browser = Some(name.clone());
                 }
-                ok(&match crate::apps::wait_front(name, Duration::from_millis(1500)) {
+                let in_front = crate::apps::wait_front(name, Duration::from_millis(1500));
+                // It works in this app now, whatever the user clicks next.
+                if let Some(f) = in_front.as_ref().filter(|f| crate::apps::same_app(f, name))
+                    && let Some(pid) = crate::apps::front_pid()
+                {
+                    self.work_app = Some((pid, f.clone()));
+                }
+                ok(&match in_front {
                     Some(f) if crate::apps::same_app(&f, name) => format!("ok; {f} is in front.{renamed}"),
                     Some(f) => format!("ok; {name} is starting ({f} is still in front). Don't open it again; wait for it.{renamed}"),
                     None => format!("ok; opened {name}.{renamed}"),
@@ -2380,13 +2708,24 @@ impl Agent {
             Action::OpenUrl { url, app } if url.trim().to_lowercase().starts_with("mailto:") => {
                 // The user's mail handler, not a browser tab.
                 let _ = app;
+                let before = crate::behind::windows();
                 open_target(url.trim())?;
+                if self.behind() {
+                    self.enter_new_window(&before);
+                }
                 ok("ok; opened in the default mail app")
             }
             Action::OpenUrl { url, app } => {
                 let url = if url.contains("://") { url.clone() } else { format!("https://{url}") };
                 let front = crate::apps::front().filter(|f| crate::apps::is_browser(f));
                 let browser = pick_browser(app.as_deref(), front.as_deref(), self.browser.as_deref(), &self.repeats.said);
+                if self.behind()
+                    && let Some(b) = browser.clone().or_else(crate::apps::default_browser)
+                    && let Some(msg) = self.open_page_behind(&url, &b)?
+                {
+                    self.browser = Some(b);
+                    return ok(&msg);
+                }
                 match &browser {
                     Some(b) => {
                         open_url_in(&url, b)?;
@@ -2408,13 +2747,27 @@ impl Agent {
             }
             Action::ComposeEmail { to, subject, body, client } => {
                 if client.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case("mail")) {
+                    let before = crate::behind::windows();
                     open_url_in(&mailto_url(to, subject, body), "Mail")?;
+                    if self.behind() {
+                        self.enter_new_window(&before);
+                    }
                     return ok("ok; a new Apple Mail message is open with To, Subject and body filled in. \
                                Check it on screen; it is not sent.");
                 }
                 let url = gmail_compose_url(to, subject, body);
                 let front = crate::apps::front().filter(|f| crate::apps::is_browser(f));
-                match front.or_else(|| self.browser.clone()) {
+                let browser = front.or_else(|| self.browser.clone());
+                if self.behind()
+                    && let Some(b) = browser.clone().or_else(crate::apps::default_browser)
+                    && self.open_page_behind(&url, &b)?.is_some()
+                {
+                    self.browser = Some(b);
+                    return ok("ok; a Gmail compose window is opening with To, Subject and body filled in, in a \
+                               window behind the user's. Check it in the next picture; it is not sent. If Gmail \
+                               shows a sign-in page, ask the user to sign in.");
+                }
+                match browser {
                     Some(b) => {
                         open_url_in(&url, &b)?;
                         self.browser = Some(b);
@@ -2424,12 +2777,40 @@ impl Agent {
                 ok("ok; a Gmail compose window is opening with To, Subject and body filled in. Check it on \
                     screen; it is not sent. If Gmail shows a sign-in page, ask the user to sign in.")
             }
+            Action::Menu { path } => {
+                if let Some(l) = path.last().filter(|l| guard::risky_click(l) && !self.confirmed && self.confirm_sends())
+                    && let Some(msg) = self.confirm_here(&action.describe(), &format!("Choose \u{201c}{l}\u{201d}"))?
+                {
+                    return ok(&msg);
+                }
+                if let Some(work) = crate::behind::work() {
+                    // Commands act on the app's key window.
+                    crate::behind::focus(&work)?;
+                }
+                match ax::menu(path) {
+                    Ok(done) => ok(&format!("ok; chose {done}")),
+                    Err(why) => ok(&format!("not chosen: {why}")),
+                }
+            }
+            Action::WholeScreen => {
+                self.closed = None;
+                crate::behind::set_work(None);
+                self.view_changed = true;
+                ok("ok; the next picture shows the whole screen")
+            }
             Action::QuitApp { name } => {
                 let said = crate::apps::quit(name);
+                if crate::behind::work().is_some_and(|w| crate::apps::same_app(&w.name, name)) {
+                    crate::behind::set_work(None);
+                    self.view_changed = true;
+                }
                 if self.browser.as_deref().is_some_and(|b| crate::apps::same_app(b, name)) {
                     self.browser = None;
                 }
                 ok(&said)
+            }
+            Action::Annotate { .. } if crate::behind::work().is_some() => {
+                ok("not drawn: you see one window, which the user's own may cover. Use whole_screen first, then point.")
             }
             Action::Annotate { kind, points, radius, label, seconds } => {
                 self.annotate(kind, points, *radius, label.clone(), *seconds);
@@ -2485,6 +2866,11 @@ impl Agent {
                 self.reply(question);
                 Ok(("asked; waiting for the user's answer".into(), After::WaitUser))
             }
+            Action::Reflex(_) if crate::behind::work().is_some() => {
+                self.go_in_front("reflex needs the real pointer");
+                self.view_changed = true;
+                ok("not done: this works only in front, so the app goes there once the user pauses. Look at the newest frame and do this step again.")
+            }
             Action::Reflex(spec) => {
                 // Model-space region -> screen points, then a local loop.
                 let region = spec.region.map(|(x, y, w, h)| {
@@ -2522,7 +2908,26 @@ impl Agent {
             .ok_or_else(|| anyhow::anyhow!("input control unavailable"))
     }
 
+    /// A click with a pointer: sent to the window worked in, or done with
+    /// the real one.
+    fn pointer_click(&mut self, x: i32, y: i32, button: enigo::Button, clicks: u32) -> Result<()> {
+        if let Some(work) = crate::behind::work() {
+            if button == enigo::Button::Middle {
+                anyhow::bail!("only left and right clicks work in a window behind the user's");
+            }
+            return crate::behind::click(&work, (x as f64, y as f64), button == enigo::Button::Right, clicks);
+        }
+        self.clear_way(x, y);
+        self.ctl_mut()?.click(x, y, button, clicks)
+    }
+
     fn ripple(&self, x: i32, y: i32) {
+        if crate::behind::work().is_some() {
+            self.point_at(x, y);
+            if !self.shared.agent_cursor_visible.load(Ordering::SeqCst) {
+                return;
+            }
+        }
         self.shared.ui.lock().ripples.push(Ripple { x: x as f32, y: y as f32, created: Instant::now() });
     }
 
@@ -2573,10 +2978,10 @@ impl Agent {
             (x1.min(x2), y1.min(y2), (x2 - x1).abs().max(4.0), (y2 - y1).abs().max(4.0))
         };
         let scale = {
-            let (sw, _) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
+            let (_, _, sw, _) = self.display();
             match self.coord_space {
-                CoordinateSpace::Normalized1000 => sw as f64 / 1000.0,
-                CoordinateSpace::Image => sw as f64 / self.frame_size.0.max(1) as f64,
+                CoordinateSpace::Normalized1000 => sw / 1000.0,
+                CoordinateSpace::Image => sw / self.frame_size.0.max(1) as f64,
             }
         };
         let mark = match kind {
@@ -2914,6 +3319,7 @@ fn guided(action: &Action) -> bool {
             | Action::OpenApp { .. }
             | Action::OpenUrl { .. }
             | Action::QuitApp { .. }
+            | Action::Menu { .. }
             | Action::ComposeEmail { .. }
             | Action::Reflex(_)
     )
@@ -2935,6 +3341,17 @@ fn coordinate_rules(space: CoordinateSpace, w: u32, h: u32) -> String {
 fn open_app(name: &str) -> Result<()> {
     let st = std::process::Command::new("open").args(["-a", name]).status()?;
     if !st.success() {
+        anyhow::bail!("no application named {name:?}");
+    }
+    Ok(())
+}
+
+/// The same without bringing it to the front.
+fn open_app_quietly(name: &str) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return open_app(name);
+    }
+    if !std::process::Command::new("open").args(["-g", "-a", name]).status()?.success() {
         anyhow::bail!("no application named {name:?}");
     }
     Ok(())
@@ -3202,6 +3619,66 @@ const EMPTY_RETRIES: u32 = 2;
 /// What the model is told after an empty reply.
 const EMPTY_NUDGE: &str = "Your last reply was empty: no text and no tool call, so nothing was done. \
     Look at the screen and continue the task with a tool call, or call done if it is finished.";
+
+/// Clicks on one spot, with little else in between, before the model is asked
+/// to look again.
+const STUCK_CLICKS: usize = 3;
+/// How many of its latest clicks are looked at for that.
+const STUCK_WINDOW: usize = 5;
+/// What the model is told then. Some tasks do want many clicks on one spot
+/// (a counter), so it is a question, not an order.
+const STUCK_NUDGE: &str = "Note: you have now clicked the same spot three times. If the task asks for \
+    that and it is working, go on. If it is not working, do not click there again: find the element in the \
+    newest frame and work out its x and y afresh in the coordinate space described above (both axes the \
+    same way), or use the keyboard: enter to submit text you typed, tab to reach the next field.";
+
+/// What the model is told when it clicks a spot it clicked just before. Many
+/// buttons look the same after a click, and it then clicked on and on.
+const AGAIN_NUDGE: &str = "Note: you clicked that same spot in your step before too, and both clicks were made. \
+    A button often looks the same after it was clicked, so take the first click as done and do not click it \
+    again, unless the task asks for several clicks there. Go on with the next step, or call done if that was all.";
+
+/// A step that made way for the user and was not carried out. Its click
+/// doesn't count as made: told so, the model went on without clicking.
+fn left_undone(result: &str) -> bool {
+    result.starts_with("not done:")
+}
+
+/// Where it clicked in this task, to notice when it is stuck on one spot.
+#[derive(Default)]
+struct Clicks {
+    spots: Vec<(f64, f64)>,
+    /// The spot, when its last action was a click.
+    last: Option<(f64, f64)>,
+}
+
+impl Clicks {
+    /// Takes in this turn's actions. The note for the model when it clicked
+    /// the spot it clicked just before, or for the third time with other
+    /// steps in between. From a real chat: it typed into a search box, saw no
+    /// results, and went on clicking the box instead of pressing enter.
+    fn note<'a>(&mut self, calls: impl Iterator<Item = &'a ToolCall>) -> Option<&'static str> {
+        let near = |(a, b): (f64, f64), (x, y): (f64, f64)| (a - x).abs() <= 8.0 && (b - y).abs() <= 8.0;
+        let mut note = None;
+        for c in calls {
+            let at = (c.name == "click").then(|| Some((c.args["x"].as_f64()?, c.args["y"].as_f64()?))).flatten();
+            let before = std::mem::replace(&mut self.last, at);
+            let Some(at) = at else { continue };
+            self.spots.push(at);
+            if self.spots.len() > STUCK_WINDOW {
+                self.spots.remove(0);
+            }
+            if before.is_some_and(|b| near(b, at)) {
+                note = Some(AGAIN_NUDGE);
+            } else if self.spots.iter().filter(|s| near(**s, at)).count() >= STUCK_CLICKS {
+                note = Some(STUCK_NUDGE);
+                // Count afresh, so it is said once per three clicks.
+                self.spots.clear();
+            }
+        }
+        note
+    }
+}
 
 /// One model reply, as far as deciding whether to ask again goes.
 struct Reply<'a> {
@@ -3621,6 +4098,40 @@ mod guide_tests {
         cfg.behavior.guide_mode = true;
         let guide = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
         assert!(guide.contains("GUIDE MODE is on"));
+    }
+
+    #[test]
+    fn a_model_that_answers_in_thousandths_hears_no_pixel_sizes() {
+        let cfg = Config::default();
+        let of = |space| instructions(&cfg, (1470, 956), (1280, 832), space, false, false);
+        let relative = of(CoordinateSpace::Normalized1000);
+        assert!(!relative.contains("1280") && !relative.contains("1470") && !relative.contains("pixels"), "{relative}");
+        assert!(relative.contains("live video feed of the screen, oldest first"), "{relative}");
+        let image = of(CoordinateSpace::Image);
+        assert!(image.contains("(1280x832 pixels), oldest first") && image.contains("main display 1470x956 points"), "{image}");
+    }
+
+    #[test]
+    fn clicking_one_spot_over_and_over_is_noticed() {
+        let call = |name: &str, x: f64, y: f64| ToolCall { id: "1".into(), name: name.into(), args: serde_json::json!({"x": x, "y": y}) };
+        let run = |calls: Vec<ToolCall>| {
+            let mut clicks = Clicks::default();
+            calls.iter().map(|c| clicks.note(std::iter::once(c))).collect::<Vec<_>>()
+        };
+        // Click, type, click again, type, click again: stuck at the third.
+        let search = run(vec![
+            call("click", 377.0, 217.0), call("type_text", 0.0, 0.0), call("click", 377.0, 217.0),
+            call("type_text", 0.0, 0.0), call("click", 380.0, 215.0),
+        ]);
+        assert_eq!(search, [None, None, None, None, Some(STUCK_NUDGE)]);
+        // The same button twice in a row: the first click counts.
+        let button = run(vec![call("click", 252.0, 523.0), call("click", 252.0, 523.0), call("scroll", 0.0, 0.0), call("click", 252.0, 523.0)]);
+        assert_eq!(button, [None, Some(AGAIN_NUDGE), None, Some(STUCK_NUDGE)]);
+        assert!(left_undone("not done: the user was using Mail, so this waited to keep out of their way."));
+        assert!(!left_undone("ok; pressed it"));
+        // Different places, as in a list of checkboxes, are ordinary work.
+        let list = run((0..6).map(|i| call("click", 207.0, 300.0 + 37.0 * i as f64)).collect());
+        assert!(list.iter().all(|s| s.is_none()));
     }
 }
 

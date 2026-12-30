@@ -457,7 +457,9 @@ impl ChatWindow {
             self.composer(ui, pal);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new(if self.use_computer {
+                    RichText::new(if self.use_computer && self.shared.own_cursor() {
+                        "Use computer is on: Open Skydive acts on your screen. Press Esc twice to stop it."
+                    } else if self.use_computer {
                         "Use computer is on: Open Skydive acts on your screen. Move the mouse to take over."
                     } else {
                         "Open Skydive can make mistakes. Check important info."

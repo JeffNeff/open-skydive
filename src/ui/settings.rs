@@ -658,6 +658,22 @@ impl SettingsPage {
                      Anything else is still clicked with the pointer.",
                 );
             });
+            if cfg!(target_os = "macos") {
+                row(ui, pal, "", |ui| {
+                    ui.checkbox(&mut b.own_cursor, "Use its own pointer and leave the mouse to me").on_hover_text(
+                        "Moving the mouse no longer pauses a task: use Stop, press Esc twice, or the hotkey. \
+                         While you use another app it waits, and goes on when you come back or leave the computer alone for 15 seconds. \
+                         A click it can't press in the background borrows your pointer for a moment.",
+                    );
+                });
+                row(ui, pal, "", |ui| {
+                    ui.add_enabled(b.own_cursor, egui::Checkbox::new(&mut b.behind_windows, "Work in a window behind mine")).on_hover_text(
+                        "It sees and controls only the window it works in, also when yours cover it, so you can go on \
+                         working. It still waits when you use another window of the same app, and when an app only \
+                         reacts in front. Needs macOS 14.2 or later. Copying uses the one clipboard you both have.",
+                    );
+                });
+            }
             row(ui, pal, "", |ui| {
                 ui.checkbox(&mut b.read_pages, "Find buttons on web pages by reading the page").on_hover_text(
                     "Asks Chrome, Brave, Edge, Vivaldi or Safari where a button is: faster and exact. \

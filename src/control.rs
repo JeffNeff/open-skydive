@@ -258,11 +258,25 @@ impl Controller {
         }
     }
 
+    /// Take the agent's drawn pointer to (x, y); the real one stays put.
+    fn glide(&mut self, x: i32, y: i32) -> Result<()> {
+        self.check()?;
+        let (x, y) = self.clamp(x, y);
+        let from = self.shared.agent_pos();
+        self.travel(from, (x, y), false)
+    }
+
+    /// Move the real pointer there and leave it (to hover).
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
         self.check()?;
         let (x, y) = self.clamp(x, y);
-        let _busy = BusyGuard::new(&self.shared);
-        let (sx, sy) = self.cursor();
+        let shared = self.shared.clone();
+        let _busy = BusyGuard::new(&shared);
+        let from = self.cursor();
+        self.travel(from, (x, y), true)
+    }
+
+    fn travel(&mut self, (sx, sy): (i32, i32), (x, y): (i32, i32), real: bool) -> Result<()> {
         let dist = (((x - sx) as f32).powi(2) + ((y - sy) as f32).powi(2)).sqrt();
         let base = self.speed().move_millis() as f32;
         // Short hops are quicker than long sweeps.
@@ -279,7 +293,9 @@ impl Controller {
                 let e = ease_in_out(t);
                 let cx = sx as f32 + (x - sx) as f32 * e;
                 let cy = sy as f32 + (y - sy) as f32 * e;
-                Self::raw_move(&mut self.backend, cx.round() as i32, cy.round() as i32)?;
+                if real {
+                    Self::raw_move(&mut self.backend, cx.round() as i32, cy.round() as i32)?;
+                }
                 self.shared.set_agent_pos(cx.round() as i32, cy.round() as i32);
                 if t >= 1.0 {
                     break;
@@ -290,13 +306,22 @@ impl Controller {
                 std::thread::sleep(Duration::from_millis(8));
             }
         }
-        Self::raw_move(&mut self.backend, x, y)?;
+        if real {
+            Self::raw_move(&mut self.backend, x, y)?;
+        }
         self.shared.set_agent_pos(x, y);
         self.shared.repaint();
         Ok(())
     }
 
     pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
+        if self.shared.own_cursor() {
+            self.glide(x, y)?;
+            self.check()?;
+            let (x, y) = self.clamp(x, y);
+            let _busy = BusyGuard::new(&self.shared);
+            return crate::beside::borrow((x, y), || Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3)));
+        }
         self.move_to(x, y)?;
         self.check()?;
         let (x, y) = self.clamp(x, y);
@@ -331,6 +356,14 @@ impl Controller {
     }
 
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+        if self.shared.own_cursor() {
+            self.glide(from.0, from.1)?;
+            return crate::beside::borrow(to, || self.drag_real(from, to));
+        }
+        self.drag_real(from, to)
+    }
+
+    fn drag_real(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.move_to(from.0, from.1)?;
         self.check()?;
         {
@@ -346,10 +379,38 @@ impl Controller {
     }
 
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+        if self.shared.own_cursor() {
+            self.glide(x, y)?;
+            self.check()?;
+            let (x, y) = self.clamp(x, y);
+            let _busy = BusyGuard::new(&self.shared);
+            return crate::beside::borrow((x, y), || {
+                Self::raw_move(&mut self.backend, x, y)?;
+                // Scrolling goes to what is under the pointer once it is there.
+                std::thread::sleep(Duration::from_millis(20));
+                Self::raw_scroll(&mut self.backend, dx, dy)
+            });
+        }
         self.move_to(x, y)?;
         self.check()?;
         let _busy = BusyGuard::new(&self.shared);
         Self::raw_scroll(&mut self.backend, dx, dy)
+    }
+
+    /// Type into `app` only, beside a user who may click elsewhere at any
+    /// moment: before every few characters, look whether it still has the
+    /// keyboard. How many characters were typed.
+    pub fn type_into(&mut self, text: &str, app: i32) -> Result<usize> {
+        const FEW: usize = 12;
+        let clicks = crate::beside::clicks();
+        let chars: Vec<char> = text.chars().collect();
+        for (i, few) in chars.chunks(FEW).enumerate() {
+            if crate::apps::front_pid() != Some(app) || crate::beside::clicks() != clicks {
+                return Ok(i * FEW);
+            }
+            self.type_text(&few.iter().collect::<String>())?;
+        }
+        Ok(chars.len())
     }
 
     /// Type text, in chunks so a stop takes effect quickly.

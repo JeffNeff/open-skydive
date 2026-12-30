@@ -62,6 +62,11 @@ pub struct ModelConfig {
     pub max_tokens: u32,
     pub temperature: f32,
     pub timeout_secs: u64,
+    /// Whether a model that can think before it answers does so (Qwen and
+    /// others behind llama.cpp, vLLM or SGLang). Thinking can turn one click
+    /// into a minute. Not set: the server decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
 }
 
 impl Default for ModelConfig {
@@ -79,6 +84,7 @@ impl Default for ModelConfig {
             max_tokens: 1024,
             temperature: 0.2,
             timeout_secs: 120,
+            thinking: None,
         }
     }
 }
@@ -436,6 +442,13 @@ pub struct BehaviorConfig {
     /// moving the pointer, so the user keeps the mouse. Falls back to a
     /// pointer click when the element can't be pressed.
     pub background_clicks: bool,
+    /// The agent keeps a pointer of its own and the mouse stays the user's:
+    /// moving it doesn't pause a task (Stop, Esc Esc and the hotkey do), and
+    /// while the user is in another app the agent waits. macOS only.
+    pub own_cursor: bool,
+    /// With `own_cursor`: work in one app's window behind the user's, seeing
+    /// only that window, instead of waiting for the front. macOS 14.2 and later.
+    pub behind_windows: bool,
     /// Find a control on a web page by asking the browser (Chrome-family
     /// browsers and Safari, with "Allow JavaScript from Apple Events" on)
     /// before searching Accessibility. Off by default: it runs a read-only
@@ -464,6 +477,8 @@ impl Default for BehaviorConfig {
             compact: true,
             stay_awake: true,
             background_clicks: true,
+            own_cursor: false,
+            behind_windows: false,
             read_pages: false,
             guide_mode: false,
             allow_other_apps: false,

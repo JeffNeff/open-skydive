@@ -32,6 +32,10 @@ pub enum Action {
     /// `app`: the browser to open it in; None picks one (see the agent).
     OpenUrl { url: String, app: Option<String> },
     QuitApp { name: String },
+    /// A command of the app's menu bar: ["File", "Save"].
+    Menu { path: Vec<String> },
+    /// Show the whole screen again instead of one app's window.
+    WholeScreen,
     /// A new email with these fields filled in; `client` "mail" for Apple
     /// Mail, otherwise Gmail in the browser. Never sends.
     ComposeEmail { to: String, subject: String, body: String, client: Option<String> },
@@ -89,6 +93,8 @@ impl Action {
             Action::OpenApp { name } => format!("Opening {name}"),
             Action::OpenUrl { url, .. } => format!("Opening {}", ellipsize(url, 48)),
             Action::QuitApp { name } => format!("Quitting {name}"),
+            Action::Menu { path } => format!("Choosing {}", path.join(" > ")),
+            Action::WholeScreen => "Looking at the whole screen".into(),
             Action::ComposeEmail { to, .. } => format!("Writing an email to {to}"),
             Action::BlenderScript { title, .. } => match title {
                 Some(t) => format!("Building \u{201c}{}\u{201d} in Blender", ellipsize(t, 40)),
@@ -126,6 +132,7 @@ impl Action {
                 | Action::OpenApp { .. }
                 | Action::OpenUrl { .. }
                 | Action::QuitApp { .. }
+                | Action::Menu { .. }
                 | Action::ComposeEmail { .. }
                 | Action::BlenderScript { .. }
         ) || matches!(self, Action::Reflex(s) if s.action != ReflexAction::Move)
@@ -149,6 +156,46 @@ fn sensitive_prop() -> Value {
 
 fn xy() -> Value {
     json!({"type": "number"})
+}
+
+/// Say on every x and y what the numbers mean, for a model that answers in
+/// 0-1000. Told only in the system prompt, Qwen gave some heights in pixels.
+pub fn name_coordinates(specs: &mut [ToolSpec], space: crate::config::CoordinateSpace) {
+    if space != crate::config::CoordinateSpace::Normalized1000 {
+        return;
+    }
+    for spec in specs {
+        let Some(props) = spec.parameters["properties"].as_object_mut() else { continue };
+        for (names, ends) in [
+            (["x", "x1", "x2"], "0 = left edge, 1000 = right edge"),
+            (["y", "y1", "y2"], "0 = top edge, 1000 = bottom edge"),
+        ] {
+            for name in names {
+                if props.get(name) == Some(&xy()) {
+                    props.insert(name.into(), json!({"type": "number", "description": format!("Normalized 0-1000: {ends}")}));
+                }
+            }
+        }
+    }
+}
+
+/// The extra tools for working in one window behind the user's.
+pub fn window_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "menu",
+            description: "Choose a command from the menu bar of the app you work in (the menu bar is not in the picture), e.g. \"File > Save\" or \"Edit > Find > Find\u{2026}\". A wrong name gets you the list of names there.",
+            parameters: json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Menu, submenus and command, separated by >"},
+                "sensitive": sensitive_prop(),
+                "reason": {"type": "string"}}, "required": ["path"]}),
+        },
+        ToolSpec {
+            name: "whole_screen",
+            description: "See the whole screen again instead of only the window you work in, e.g. to answer a question about what the user has open. open_app goes back to an app.",
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+    ]
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -179,7 +226,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "scroll",
-            description: "Scroll at (x, y). dy > 0 scrolls up / back, dy < 0 scrolls down. Units are wheel notches (3-10 is typical). In a voice call, keep: true keeps scrolling by itself (dy notches every 0.1 s: 1 slow, 2-4 normal, 6+ fast) until the user speaks or you act again: use it for \"keep scrolling\", \"scroll till I say stop\".",
+            description: "Scroll at (x, y): a point on the text or rows of the list, page or pane that should move, not on empty space beside it (if nothing moved, that was why: aim at a row). dy > 0 scrolls up / back, dy < 0 scrolls down. Units are wheel notches (3-10 is typical). In a voice call, keep: true keeps scrolling by itself (dy notches every 0.1 s: 1 slow, 2-4 normal, 6+ fast) until the user speaks or you act again: use it for \"keep scrolling\", \"scroll till I say stop\".",
             parameters: json!({"type": "object", "properties": {
                 "x": xy(), "y": xy(), "dx": {"type": "integer"}, "dy": {"type": "integer"},
                 "keep": {"type": "boolean", "description": "Voice call only: keep scrolling until the user speaks"}}, "required": ["x", "y", "dy"]}),
@@ -520,6 +567,18 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             code: string(&a, "code").or_else(|| string(&a, "script")).ok_or_else(|| anyhow!("missing 'code'"))?,
             title: string(&a, "title").or_else(|| string(&a, "name")).filter(|s| !s.trim().is_empty()),
         },
+        "menu" | "choose_menu" => {
+            let path: Vec<String> = match a.get("path") {
+                Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.as_str()).map(|p| p.trim().to_string()).collect(),
+                _ => req_str(&a, "path")?.split(['>', '\u{2192}', '\u{25b8}']).map(|p| p.trim().to_string()).collect(),
+            };
+            let path: Vec<String> = path.into_iter().filter(|p| !p.is_empty()).collect();
+            if path.len() < 2 {
+                return Err(anyhow!("path needs the menu and the command, e.g. \"File > Save\""));
+            }
+            Action::Menu { path }
+        }
+        "whole_screen" => Action::WholeScreen,
         "quit_app" | "close_app" | "quit" => Action::QuitApp {
             name: string(&a, "name").or_else(|| string(&a, "app")).ok_or_else(|| anyhow!("missing 'name'"))?,
         },
@@ -710,6 +769,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_a_menu_command() {
+        let save = Action::Menu { path: vec!["File".into(), "Save".into()] };
+        assert_eq!(parse(&call("menu", json!({"path": "File > Save"}))).unwrap().action, save);
+        assert_eq!(parse(&call("menu", json!({"path": ["File", "Save"]}))).unwrap().action, save);
+        assert!(parse(&call("menu", json!({"path": "File"}))).is_err());
+        assert!(!specs().iter().any(|s| s.name == "menu"), "only offered when the menu bar isn't in the picture");
+        assert!(window_specs().iter().any(|s| s.name == "menu"));
+    }
+
+    #[test]
     fn parses_keys_from_arrays() {
         let p = parse(&call("hotkey", json!({"keys": ["cmd", "shift", "t"]}))).unwrap();
         assert_eq!(p.action, Action::Key { combo: "cmd+shift+t".into() });
@@ -783,4 +852,18 @@ mod tests {
             assert_eq!(s.parameters["type"], "object", "{}", s.name);
         }
     }
+
+    #[test]
+    fn coordinates_say_what_they_mean() {
+        use crate::config::CoordinateSpace;
+        let mut specs = specs();
+        name_coordinates(&mut specs, CoordinateSpace::Image);
+        assert_eq!(specs[0].parameters["properties"]["y"], xy());
+        name_coordinates(&mut specs, CoordinateSpace::Normalized1000);
+        for (tool, arg) in [("click", "y"), ("drag", "y2"), ("annotate", "y")] {
+            let spec = specs.iter().find(|s| s.name == tool).unwrap();
+            assert!(spec.parameters["properties"][arg]["description"].as_str().unwrap().contains("1000 = bottom"), "{tool}");
+        }
+    }
+
 }

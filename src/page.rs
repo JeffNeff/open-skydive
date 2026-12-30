@@ -18,6 +18,11 @@ pub enum Family {
 }
 
 /// Which way `app` runs page scripts, if it can.
+/// Chrome and its relatives, which take `--new-window`.
+pub fn chromium(app: &str) -> bool {
+    family(app) == Some(Family::Chromium)
+}
+
 pub fn family(app: &str) -> Option<Family> {
     match app {
         "Google Chrome" | "Google Chrome Beta" | "Google Chrome Dev" | "Google Chrome Canary" | "Chromium"

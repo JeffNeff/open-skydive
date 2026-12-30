@@ -30,6 +30,11 @@ pub struct Frame {
     pub captured: Instant,
     /// Tiny grayscale fingerprint used to tell when the screen has settled.
     pub signature: Arc<[u8]>,
+    /// The part of the screen it shows, in screen points, when that is one
+    /// app's window (see `behind`); None for the main display.
+    pub area: Option<crate::behind::Rect>,
+    /// The process that window belongs to.
+    pub window_of: Option<i32>,
 }
 
 impl Frame {
@@ -50,6 +55,15 @@ impl Frame {
             .map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs())
             .sum();
         sum as f32 / self.signature.len() as f32
+    }
+
+    /// Whether something changed that a person would see, however small: a
+    /// typed word moves the mean of the whole screen by almost nothing, but
+    /// one cell of it by a lot. A blinking text cursor stays below this.
+    pub fn looks_different(&self, other: &Frame) -> bool {
+        const CELL: u8 = 16;
+        self.signature.len() != other.signature.len()
+            || self.signature.iter().zip(other.signature.iter()).any(|(a, b)| a.abs_diff(*b) >= CELL)
     }
 }
 
@@ -248,6 +262,43 @@ impl LiveFeed {
         }
     }
 
+    /// After an action, wait until the screen looks different from `before`
+    /// and has then kept still for a moment, or `timeout`. `wait_settled`
+    /// returned on two equal frames, and those came before the reaction: a
+    /// menu title flashes at once on cmd+n, the window follows later. The
+    /// model then saw the old screen and did the step again.
+    pub fn wait_reacted(&self, before: Option<&Frame>, after: Instant, timeout: Duration) {
+        /// Still this long: done.
+        const QUIET: Duration = Duration::from_millis(300);
+        /// Nothing at all happened for this long: nothing will.
+        const NOTHING: Duration = Duration::from_millis(900);
+        let deadline = after + timeout;
+        let mut b = self.buffers.lock();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let changed_at = b
+                .recent
+                .iter()
+                .zip(b.recent.iter().skip(1))
+                .filter(|(was, is)| is.looks_different(was))
+                .map(|(_, is)| is.at)
+                .next_back()
+                .map_or(after, |t| t.max(after));
+            let reacted = match (before, b.recent.back()) {
+                (Some(before), Some(last)) => last.looks_different(before),
+                _ => false,
+            };
+            let ready = if reacted { changed_at + QUIET } else { (after + NOTHING).max(changed_at + QUIET) };
+            if now >= ready {
+                return;
+            }
+            self.new_frame.wait_until(&mut b, ready.min(deadline));
+        }
+    }
+
     /// After an action, wait until the screen has reacted and stopped
     /// changing (two consecutive near-identical frames), or `timeout`.
     /// Returns as soon as possible, so a fast app means a fast agent.
@@ -317,6 +368,10 @@ impl LiveFeed {
                     self.wake.wait_for(&mut g, Duration::from_millis(500));
                 }
             }
+            if crate::behind::work().is_some() {
+                self.window_session();
+                continue;
+            }
             if let Err(e) = self.stream_session() {
                 log::warn!("video stream unavailable ({e:#}); falling back to polling");
                 self.poll_session();
@@ -344,6 +399,109 @@ impl LiveFeed {
             .ok_or_else(|| anyhow::anyhow!("no monitor found"))
     }
 
+    /// Pictures of the one window the agent works in, for as long as it does.
+    /// The video recorder can't be used: it shows what is on top.
+    #[cfg(target_os = "macos")]
+    fn window_session(&self) {
+        use crate::behind::{windows, work, Camera};
+        const EVERY: Duration = Duration::from_millis(120);
+        log::info!("live feed: one window");
+        let mut camera: Option<Camera> = None;
+        let mut failed_since: Option<Instant> = None;
+        let mut seen: (i32, Vec<u32>) = (0, Vec::new());
+        while self.wanted() {
+            let t = Instant::now();
+            let Some(now) = work() else { break };
+            let width = self.shared.config.read().capture.image_width.max(320);
+            let list = windows();
+            if seen.0 != now.pid {
+                seen = (now.pid, list.iter().filter(|w| w.pid == now.pid).map(|w| w.id).collect());
+            }
+            // One the user opens in the same app is theirs.
+            if let Some(new) = now.came(&list, &mut seen.1)
+                && crate::apps::users_front_pid() == Some(now.pid)
+                && crate::beside::idle() < Duration::from_millis(1500)
+            {
+                log::info!("behind: the user opened a window of {}; leaving it alone", now.name);
+                crate::behind::is_the_users(&now, new);
+                continue;
+            }
+            // It may have opened another window and work in that one now.
+            if let Some(w) = now.window(&list).filter(|w| now.id != Some(w.id)) {
+                crate::behind::moved_to(&now, w.id);
+                continue;
+            }
+            let shot = now.view(&list).ok_or_else(|| anyhow::anyhow!("{} has no window", now.name)).and_then(|view| {
+                if !camera.as_ref().is_some_and(|c| c.fits(&now, view)) {
+                    camera = None;
+                }
+                let c = match camera.take() {
+                    Some(c) => c,
+                    None => Camera::new(&now, view)?,
+                };
+                camera.insert(c).shoot(view, width)
+            });
+            match shot {
+                // The target may have changed while the picture was taken.
+                Ok((img, area)) if work().as_ref() == Some(&now) => {
+                    failed_since = None;
+                    self.ingest(img, Some((now.pid, area)));
+                }
+                Ok(_) => {}
+                // On another desktop: it comes back when the user does.
+                Err(_) if crate::behind::away(&now) => {
+                    camera = None;
+                    failed_since = None;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Err(e) => {
+                    camera = None;
+                    if failed_since.is_none() {
+                        log::info!("live feed: no picture of the window: {e:#}");
+                    }
+                    let since = *failed_since.get_or_insert(t);
+                    if since.elapsed() > Duration::from_secs(4) {
+                        // Closed, minimised or gone to another space.
+                        log::warn!("live feed: the window is gone; back to the whole screen");
+                        crate::behind::lost(&now);
+                        break;
+                    }
+                }
+            }
+            if let Some(rest) = EVERY.checked_sub(t.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+        self.forget();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn window_session(&self) {
+        crate::behind::set_work(None);
+    }
+
+    /// Wait until the newest frame shows what is worked in now: that window,
+    /// or the whole screen again.
+    pub fn wait_for_view(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut b = self.buffers.lock();
+        while !b.recent.back().is_some_and(|f| f.window_of == crate::behind::work().map(|w| w.pid)) {
+            if self.new_frame.wait_until(&mut b, deadline.min(Instant::now() + Duration::from_millis(200))).timed_out()
+                && Instant::now() >= deadline
+            {
+                return;
+            }
+        }
+    }
+
+    /// Drop the frames so far: what comes next shows something else.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn forget(&self) {
+        let mut b = self.buffers.lock();
+        b.recent.clear();
+        b.history.clear();
+    }
+
     /// Continuous capture through the platform's video API.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn stream_session(&self) -> anyhow::Result<()> {
@@ -351,9 +509,11 @@ impl LiveFeed {
         let monitor = Self::primary_monitor()?;
         let id = monitor.id().ok();
         let fps = self.shared.config.read().capture.fps.max(1);
+        // With a pointer of its own, the one on screen is the user's: it says
+        // nothing about the task, and every move of it would send a frame.
         let opts = VideoRecorderOptions::default()
             .fps(fps)
-            .captures_cursor(true)
+            .captures_cursor(!self.shared.own_cursor())
             .excludes_own_windows(true)
             .output_size(OutputSize::Logical)
             .channel_capacity(2);
@@ -363,7 +523,7 @@ impl LiveFeed {
         let mut got_any = false;
         let started = Instant::now();
         let mut checked = Instant::now();
-        while self.wanted() {
+        while self.wanted() && crate::behind::work().is_none() {
             if checked.elapsed() > Duration::from_secs(2) {
                 checked = Instant::now();
                 if Self::main_display_moved(id) {
@@ -380,7 +540,7 @@ impl LiveFeed {
                     }
                     got_any = true;
                     if let Some(img) = RgbaImage::from_raw(frame.width, frame.height, frame.raw) {
-                        self.ingest(img);
+                        self.ingest(img, None);
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -398,10 +558,7 @@ impl LiveFeed {
             }
         }
         let _ = recorder.stop();
-        let mut b = self.buffers.lock();
-        b.recent.clear();
-        b.history.clear();
-        drop(b);
+        self.forget();
         log::info!("live feed stopped");
         Ok(())
     }
@@ -436,10 +593,10 @@ impl LiveFeed {
         };
         NO_DISPLAY.store(false, Ordering::SeqCst);
         let id = monitor.id().ok();
-        while self.wanted() {
+        while self.wanted() && crate::behind::work().is_none() {
             let t = Instant::now();
             match monitor.capture_image() {
-                Ok(img) => self.ingest(img),
+                Ok(img) => self.ingest(img, None),
                 Err(_) if Self::main_display_moved(id) => {
                     log::info!("live feed: the main display changed, following it");
                     return;
@@ -476,7 +633,7 @@ impl LiveFeed {
             let t = Instant::now();
             match grab_main() {
                 Ok(img) => {
-                    self.ingest(img);
+                    self.ingest(img, None);
                     reporter.succeed();
                 }
                 Err(e) => {
@@ -513,8 +670,9 @@ impl LiveFeed {
         }
     }
 
-    fn ingest(&self, img: RgbaImage) {
-        let private = self.shared.config.read().privacy.private_mode;
+    fn ingest(&self, img: RgbaImage, area: Option<(i32, crate::behind::Rect)>) {
+        // One app's window alone shows nothing of the others.
+        let private = area.is_none() && self.shared.config.read().privacy.private_mode;
         let (width, quality) = {
             let c = self.shared.config.read();
             let w = match c.behavior.speed {
@@ -530,7 +688,7 @@ impl LiveFeed {
             let f = encode_frame(&img, SHARP_WIDTH, SHARP_QUALITY);
             *self.sharp.lock() = Some(Sharp { jpeg: f.jpeg, captured: f.captured });
         }
-        let frame = if private {
+        let mut frame = if private {
             // Shrink first: masking a 1280-wide frame is a fifth of the work.
             let mut small = if img.width() > width {
                 let h = (img.height() as u64 * width as u64 / img.width() as u64).max(1) as u32;
@@ -543,7 +701,14 @@ impl LiveFeed {
         } else {
             encode_frame(&img, width, quality)
         };
+        frame.area = area.map(|(_, a)| a);
+        frame.window_of = area.map(|(pid, _)| pid);
         let mut b = self.buffers.lock();
+        // A picture of something else says nothing about what changed.
+        if b.recent.back().is_some_and(|l| l.window_of != frame.window_of) {
+            b.recent.clear();
+            b.history.clear();
+        }
         let push_history = b
             .history
             .back()
@@ -742,6 +907,8 @@ pub fn encode_frame(img: &RgbaImage, max_width: u32, quality: u8) -> Frame {
         at,
         captured: at,
         signature: signature.into(),
+        area: None,
+        window_of: None,
     }
 }
 
@@ -1026,6 +1193,60 @@ mod tests {
         let frame = feed.wait_settled(acted, Duration::from_millis(2500));
         t.join().unwrap();
         assert!(frame.expect("a frame").difference(&before) > 100.0, "waited for the new screen");
+    }
+
+    /// Frames `ms` after `acted`, each showing the picture named.
+    fn play(feed: &Arc<LiveFeed>, acted: Instant, steps: Vec<(u64, Frame)>) -> std::thread::JoinHandle<()> {
+        let feed = feed.clone();
+        std::thread::spawn(move || {
+            for (ms, mut f) in steps {
+                std::thread::sleep((acted + Duration::from_millis(ms)).saturating_duration_since(Instant::now()));
+                f.at = Instant::now();
+                f.captured = f.at;
+                feed.buffers.lock().recent.push_back(f);
+                feed.new_frame.notify_all();
+            }
+        })
+    }
+
+    #[test]
+    fn a_flash_before_the_window_is_not_the_reaction() {
+        // The bug: cmd+n lit up a menu title for a moment, two equal frames
+        // followed, and the window that came next was never shown.
+        let feed = idle_feed();
+        let still = encode_frame(&solid(96, 60, 10), 96, 70);
+        let mut img = solid(96, 60, 10);
+        for y in 0..4 {
+            for x in 0..8 {
+                img.put_pixel(x, y, image::Rgba([250, 250, 250, 255]));
+            }
+        }
+        let flash = encode_frame(&img, 96, 70);
+        let window = encode_frame(&solid(96, 60, 200), 96, 70);
+        assert!(flash.looks_different(&still));
+        feed.buffers.lock().recent.push_back(still.clone());
+        let acted = Instant::now();
+        let t = play(
+            &feed,
+            acted,
+            vec![(20, flash.clone()), (80, flash), (140, still.clone()), (200, still.clone()), (330, window.clone())],
+        );
+        feed.wait_reacted(Some(&still), acted, Duration::from_millis(2500));
+        let took = acted.elapsed();
+        t.join().unwrap();
+        assert!(!feed.latest().unwrap().looks_different(&window), "waited for the window");
+        assert!(took < Duration::from_millis(1200), "and no longer than needed: {took:?}");
+    }
+
+    #[test]
+    fn a_step_that_changes_nothing_does_not_hold_it_up() {
+        let feed = idle_feed();
+        let still = encode_frame(&solid(96, 60, 10), 96, 70);
+        feed.buffers.lock().recent.push_back(still.clone());
+        let acted = Instant::now();
+        feed.wait_reacted(Some(&still), acted, Duration::from_millis(2500));
+        let took = acted.elapsed();
+        assert!(took >= Duration::from_millis(850) && took < Duration::from_millis(1300), "{took:?}");
     }
 
     #[test]

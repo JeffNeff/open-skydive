@@ -238,6 +238,12 @@ fn names_a_field(tw: &[String]) -> bool {
     tw.iter().all(|w| FIELD.contains(&w.as_str()))
 }
 
+/// Whether `short` is written as the first letters of a label's words.
+fn initials(label: &str, short: &str) -> bool {
+    let first: String = label.split_whitespace().filter_map(|w| w.chars().next()).flat_map(char::to_uppercase).collect();
+    !first.is_empty() && short.trim() == first
+}
+
 pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Element]) -> Check {
     let tw = target_words(target);
     if tw.is_empty() {
@@ -255,6 +261,13 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
     if let Some(e) = &under
         && takes_text(&e.role)
         && names_a_field(&tw)
+    {
+        return Check::Hit(e.clone());
+    }
+    // "C" and "AC" on a calculator's keys are Clear and All Clear.
+    if let Some(e) = &under
+        && e.role == "AXButton"
+        && initials(&e.label, target)
     {
         return Check::Hit(e.clone());
     }
@@ -295,6 +308,13 @@ pub fn decide(p: (f64, f64), target: &str, under: Option<Element>, nearby: &[Ele
         }
     };
     if let Some((_, _, e)) = near.or_else(anywhere) {
+        // The words beside a field name it: the field is what is meant.
+        if let Some(field) = &under
+            && takes_text(&field.role)
+            && e.role == "AXStaticText"
+        {
+            return Check::Hit(field.clone());
+        }
         return Check::Moved { to: (*e).clone(), from: under };
     }
     match under {
@@ -421,9 +441,10 @@ pub fn ordinal(target: &str) -> Option<(i32, String)> {
     (!target_words(&label).is_empty()).then_some((n, label))
 }
 
-pub fn on_display(e: &Element, size: (f64, f64)) -> bool {
+/// Whether an element's middle is in `area`, the part of the screen shown.
+pub fn on_display(e: &Element, area: crate::behind::Rect) -> bool {
     let (x, y) = e.center();
-    (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
+    (area.0..area.0 + area.2).contains(&x) && (area.1..area.1 + area.3).contains(&y)
 }
 
 /// Where typed text went, judged from the focused element afterwards.
@@ -440,7 +461,7 @@ pub enum Typed {
 }
 
 /// Roles that take typed text.
-fn takes_text(role: &str) -> bool {
+pub fn takes_text(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
 }
 
@@ -518,7 +539,44 @@ pub fn window_text(max_chars: usize) -> (String, bool) {
     tree::window_text(&mac::Mac, max_chars)
 }
 #[cfg(target_os = "macos")]
-pub use mac::{screen_key, trusted};
+pub use mac::{
+    answer_file_dialog, bring_front, field_text, focus_dialog_field, in_file_dialog, insert, key_window, menu, screen_key,
+    select_all, selected_text, takes_keys, thinks_in_front, trusted,
+};
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub use mac::{close_window, field_state, focus_is_in, is_main, menu_items, place_window};
+/// Only a Mac app can be worked in behind the user's windows.
+#[cfg(not(target_os = "macos"))]
+mod elsewhere {
+    pub fn selected_text() -> Option<String> {
+        None
+    }
+    pub fn field_text() -> Option<String> {
+        None
+    }
+    pub fn in_file_dialog() -> bool {
+        false
+    }
+    pub fn focus_dialog_field(_: (f64, f64)) -> bool {
+        false
+    }
+    pub fn select_all() -> bool {
+        false
+    }
+    pub fn insert(_: &str) -> bool {
+        false
+    }
+    pub fn answer_file_dialog(_: bool) -> Result<String, String> {
+        Err("there is no file dialog".into())
+    }
+}
+#[cfg(not(target_os = "macos"))]
+pub use elsewhere::*;
+#[cfg(not(target_os = "macos"))]
+pub fn menu(_: &[String]) -> Result<String, String> {
+    Err("choosing menu commands needs macOS".into())
+}
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -583,7 +641,7 @@ pub use linux::{screen_key, trusted};
 /// unique labels, on the display, not the target itself; the nearest to
 /// the aim first, the second at least 150 pt from the first so they pin
 /// both axes.
-pub fn pick_landmarks(found: &[Element], aim: (f64, f64), target: &str, display: (f64, f64)) -> Vec<Element> {
+pub fn pick_landmarks(found: &[Element], aim: (f64, f64), target: &str, display: crate::behind::Rect) -> Vec<Element> {
     let tw = target_words(target);
     let ok = |e: &&Element| {
         let words = words(&e.label);
@@ -743,6 +801,18 @@ mod tests {
         let (exact, named) = best_named("Messaging", &cards);
         assert!(named.len() == 1 && named[0].role == "AXButton", "{exact} {named:?}");
         assert!(best_named("Quantum", &cards).1.is_empty());
+    }
+
+    #[test]
+    fn a_field_is_not_left_for_the_words_beside_it() {
+        let el = |role: &str, label: &str, frame| Element { role: role.into(), label: label.into(), frame };
+        let field = el("AXTextField", "", (479.5, 286.0, 232.0, 26.0));
+        let words = [el("AXStaticText", "Save As:", (400.0, 290.0, 73.5, 18.0))];
+        assert_eq!(decide((595.0, 300.0), "Save As text field", Some(field.clone()), &words), Check::Hit(field));
+        let clear = el("AXButton", "Clear", (1225.0, 330.0, 48.0, 48.0));
+        assert_eq!(decide((1247.0, 352.0), "C", Some(clear.clone()), &[]), Check::Hit(clear.clone()));
+        assert!(matches!(decide((1247.0, 352.0), "D", Some(clear), &[]), Check::Wrong { .. }));
+        assert!(initials("All Clear", "AC") && !initials("All Clear", "a") && !initials("", ""));
     }
 
     #[test]
@@ -907,7 +977,7 @@ mod tests {
             el("AXLink", "Home", 600.0, 130.0, 40.0, 40.0),
             el("AXLink", "Jobs", 900.0, 130.0, 40.0, 40.0),
         ];
-        let marks = pick_landmarks(&found, (447.0, 443.0), "Like", (1470.0, 956.0));
+        let marks = pick_landmarks(&found, (447.0, 443.0), "Like", (0.0, 0.0, 1470.0, 956.0));
         let names: Vec<_> = marks.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(names, ["Home", "Jobs"]);
     }
@@ -945,7 +1015,7 @@ mod tests {
 
     #[test]
     fn only_the_main_display_counts() {
-        let main = (1470.0, 956.0);
+        let main = (0.0, 0.0, 1470.0, 956.0);
         assert!(on_display(&el("AXButton", "Polish", 314.0, 479.0, 53.0, 30.0), main));
         // A window on a second display to the right, and one above.
         assert!(!on_display(&el("AXButton", "Polish", 1800.0, 300.0, 53.0, 30.0), main));
@@ -1049,7 +1119,7 @@ mod tests {
 
     #[test]
     fn landmarks_are_short_unique_and_spread() {
-        let display = (1470.0, 956.0);
+        let display = (0.0, 0.0, 1470.0, 956.0);
         let found = vec![
             el("AXStaticText", "Chess benchmark", 40.0, 18.0, 230.0, 32.0),
             el("AXStaticText", "Moves", 660.0, 170.0, 60.0, 20.0),

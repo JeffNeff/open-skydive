@@ -10,6 +10,8 @@ mod agent;
 mod apps;
 mod blender;
 mod awake;
+mod behind;
+mod beside;
 mod bridge;
 mod ax;
 mod bench;
@@ -110,6 +112,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = bench::from_args(&all).or_else(|| bench_tasks::from_args(&all)) {
         return result;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(result) = behind::check::from_args(&all) {
+        return result;
+    }
     let mut args = std::env::args().skip(1);
     let mut task: Option<String> = None;
     let mut demo = false;
@@ -172,8 +178,8 @@ fn main() -> anyhow::Result<()> {
                     let display = enigo::Enigo::new(&enigo::Settings::default())
                         .ok()
                         .and_then(|e| e.main_display().ok())
-                        .map(|(w, h)| (w as f64, h as f64))
-                        .unwrap_or((1440.0, 900.0));
+                        .map(|(w, h)| (0.0, 0.0, w as f64, h as f64))
+                        .unwrap_or((0.0, 0.0, 1440.0, 900.0));
                     let request = std::env::var("AX_REQUEST").unwrap_or_default();
                     let t = std::time::Instant::now();
                     let c = decider::settle(cfg.as_ref(), &request, &target, (x, y), under, all, check, display, || {

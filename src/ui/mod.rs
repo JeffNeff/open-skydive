@@ -960,9 +960,10 @@ impl App {
 
     fn suggestions(&mut self, ui: &mut Ui, pal: &Palette) {
         let hotkey = pretty_hotkey(&self.shared.config.read().behavior.hotkey);
+        let take_over = if self.shared.own_cursor() { "Press Esc twice to stop me." } else { "Move the mouse any time to take over." };
         ui.label(
             RichText::new(format!(
-                "I can see your screen and use the mouse and keyboard. Move the mouse any time to take over. {hotkey} brings me back."
+                "I can see your screen and use the mouse and keyboard. {take_over} {hotkey} brings me back."
             ))
             .size(13.0)
             .color(pal.muted),

@@ -93,6 +93,9 @@ impl OpenAiCompatible {
             if self.cfg.temperature >= 0.0 {
                 body["temperature"] = json!(self.cfg.temperature);
             }
+            if let Some(on) = self.cfg.thinking {
+                body["chat_template_kwargs"] = json!({"enable_thinking": on});
+            }
         }
         if native && !req.tools.is_empty() {
             body["tools"] = req
@@ -360,6 +363,17 @@ impl ChatModel for OpenAiCompatible {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thinking_is_the_servers_choice_unless_set() {
+        let body = |thinking| {
+            let cfg = crate::config::ModelConfig { thinking, ..Default::default() };
+            let req = super::Request { system: "s", messages: &[], tools: &[] };
+            super::OpenAiCompatible::new(cfg).unwrap().build_body(&req)
+        };
+        assert!(body(None).get("chat_template_kwargs").is_none());
+        assert_eq!(body(Some(false))["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
     /// Cut-off arguments used to become `{}`, and `done` ran with them.
     #[test]
     fn broken_arguments_are_marked_not_dropped() {

@@ -67,7 +67,7 @@ pub struct Answer {
 /// The elements to offer: named controls near the aim and the ones named
 /// like the target, nearest first, without copies, off-display ones, or
 /// hidden skip links (unless the target names one).
-pub fn options(all: Vec<Element>, aim: (f64, f64), target: &str, display: (f64, f64)) -> Vec<Element> {
+pub fn options(all: Vec<Element>, aim: (f64, f64), target: &str, display: crate::behind::Rect) -> Vec<Element> {
     let helpers_ok = crate::ax::hidden_helper(target);
     let d = |e: &Element| if e.contains(aim) { 0.0 } else { (e.center().0 - aim.0).hypot(e.center().1 - aim.1) };
     let mut out: Vec<Element> = Vec::new();
@@ -94,14 +94,14 @@ pub fn unsure(check: &Check, aim: (f64, f64)) -> bool {
 }
 
 /// The check a decision makes. `display` maps screenshot fractions to
-/// screen points (the screenshot is the whole main display).
+/// screen points: the part of the screen the screenshot shows.
 pub fn as_check(
     d: &Decision,
     options: &[Element],
     aim: (f64, f64),
     under: Option<Element>,
     target: &str,
-    display: (f64, f64),
+    display: crate::behind::Rect,
 ) -> Check {
     let e = match d {
         // Click where the model aimed, unconfirmed.
@@ -121,7 +121,7 @@ pub fn as_check(
         Decision::Found((l, t, r, b)) => Element {
             role: "AXFound".into(),
             label: target.to_string(),
-            frame: (l * display.0, t * display.1, (r - l) * display.0, (b - t) * display.1),
+            frame: (display.0 + l * display.2, display.1 + t * display.3, (r - l) * display.2, (b - t) * display.3),
         },
     };
     if e.contains(aim) { Check::Hit(e) } else { Check::Moved { to: e, from: under } }
@@ -425,7 +425,7 @@ pub fn settle(
     under: Option<Element>,
     nearby: Vec<Element>,
     check: Check,
-    display: (f64, f64),
+    display: crate::behind::Rect,
     screen: impl FnOnce() -> Option<std::sync::Arc<Vec<u8>>>,
 ) -> Check {
     let Some(cfg) = cfg else { return check };
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn a_target_the_decider_cant_see_is_held_once() {
         // From a live call: "Apply" at a point where Jev saw it 10% likely.
-        let d = (1470.0, 956.0);
+        let d = (0.0, 0.0, 1470.0, 956.0);
         match as_check(&Decision::NotSeen, &[], (229.0, 292.0), None, "Apply", d) {
             Check::Wrong { under } => {
                 assert_eq!(under.describe(), "nothing that looks like it on the newest frame");
@@ -808,9 +808,9 @@ mod tests {
         let skip = el("AXButton", "Skip to search", 164.0, 127.0, 140.0, 32.0);
         let far = el("AXLink", "Jobs", 900.0, 130.0, 40.0, 40.0);
         let away = el("AXLink", "Other display", 3000.0, 130.0, 40.0, 40.0);
-        let o = options(vec![far.clone(), skip.clone(), field.clone(), field.clone(), away], (373.0, 143.0), "Search", (1470.0, 956.0));
+        let o = options(vec![far.clone(), skip.clone(), field.clone(), field.clone(), away], (373.0, 143.0), "Search", (0.0, 0.0, 1470.0, 956.0));
         assert_eq!(o, vec![field, far]);
-        let o = options(vec![skip.clone()], (373.0, 143.0), "Skip to search", (1470.0, 956.0));
+        let o = options(vec![skip.clone()], (373.0, 143.0), "Skip to search", (0.0, 0.0, 1470.0, 956.0));
         assert_eq!(o, vec![skip]);
     }
 
@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn decisions_turn_back_into_checks() {
         let close = el("AXButton", "Close", 1354.0, 39.0, 26.0, 26.0);
-        let d = (1470.0, 956.0);
+        let d = (0.0, 0.0, 1470.0, 956.0);
         let aim = Decision::Pick(Pick::Aim);
         assert_eq!(as_check(&aim, std::slice::from_ref(&close), (1427.0, 72.0), None, "Close", d), Check::Unknown);
         let first = Decision::Pick(Pick::Element(0));
@@ -858,7 +858,7 @@ mod tests {
         assert!(!too_far_for("Polish", &Check::Moved { to: close.clone(), from: None }, (1427.0, 72.0)));
         assert!(!too_far_for("Close", &Check::Hit(close), (1360.0, 50.0)));
         // Without a decider, settle keeps the rules' answer.
-        assert_eq!(settle(None, "", "Close", (1427.0, 72.0), None, vec![], Check::Unknown, (1470.0, 956.0), || None), Check::Unknown);
+        assert_eq!(settle(None, "", "Close", (1427.0, 72.0), None, vec![], Check::Unknown, (0.0, 0.0, 1470.0, 956.0), || None), Check::Unknown);
     }
 
     #[test]

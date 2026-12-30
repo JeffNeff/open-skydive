@@ -11,6 +11,27 @@ The [README](../README.md) shows the main features. This page lists the rest, gr
 - **Keys go to your app, not ours.** You type requests into Open Skydive, so it is often the app in front. Before any key or text (from the model or an instant command), the app you were in before comes back to the front. If it can't, nothing is typed and the model is told why.
 - **Instant commands.** Short phrases run at once, with no model call: "scroll down" (or "a little", "a page", "3 times"), "page up", "open Slack" (an installed app, matched by name), "press cmd shift t", "open github.com" (a web address with a real domain), "click" / "double click" / "right click" (at the pointer), "type Hello there", "next tab", "previous tab", "zoom in", "undo", and in a browser "go back", "reload", "new tab", "close tab", "reopen closed tab", "address bar", "find" and "scroll to the top". After one, "again", "more" and "a little more" repeat it for 15 s. Anything longer, such as "scroll down to the comments", goes to the model. They don't run during a live call, where the model is already acting.
 
+## Working beside you (macOS 14.2 or later)
+
+Two settings under `[behavior]`, also in Settings:
+
+- `own_cursor`: the agent has a pointer of its own. Moving your mouse doesn't stop a task, and it waits while you type.
+- `behind_windows` (needs `own_cursor`): it works in a window behind yours. It sees a picture of that window only, and its
+  clicks, keys and text go to that app, not to the screen. You keep the front app and your keyboard.
+
+How it treats what is yours: a web page opens in a window of its own; your other windows of that app are never shown to it
+or clicked; before it selects all text in a document that was already open, or closes one of your windows, it is stopped
+once and told whose it is; when its own window is closed, keys go nowhere until it opens or clicks another.
+
+What to know:
+
+- Menus and lists it opens show up on top of your windows for a moment.
+- The clipboard is shared with you.
+- An app that doesn't react from behind comes to the front once you pause.
+- While a phone is connected it works on the whole screen, as before.
+
+`open-skydive --behind-check REPORT` tries it on this Mac with a test document and a separate, empty Chrome.
+
 ## When a call gets stuck
 
 - **Advisor.** A stronger model is asked when the call is stuck. See [the advisor](live-calls.md#when-it-is-stuck-the-advisor).

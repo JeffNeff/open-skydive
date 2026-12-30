@@ -194,28 +194,147 @@ pub fn same_app(front: &str, wanted: &str) -> bool {
     !f.is_empty() && !w.is_empty() && (f == w || f.starts_with(&format!("{w} ")) || w.starts_with(&format!("{f} ")))
 }
 
+/// The app the agent acts on: the one it works in behind the user's windows,
+/// otherwise the one in front.
+pub fn front() -> Option<String> {
+    crate::behind::work().map(|w| w.name).or_else(users_front)
+}
+
+/// The process ID of that app.
+pub fn front_pid() -> Option<i32> {
+    crate::behind::work().map(|w| w.pid).or_else(users_front_pid)
+}
+
+#[cfg(target_os = "macos")]
+fn running(pid: i32) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
+    use objc2_app_kit::NSRunningApplication;
+    // (The bindings leave this one out.)
+    unsafe {
+        objc2::msg_send![<NSRunningApplication as objc2::ClassType>::class(), runningApplicationWithProcessIdentifier: pid]
+    }
+}
+
 /// The name of the app in front, if it can be told.
 #[cfg(target_os = "macos")]
-pub fn front() -> Option<String> {
-    use objc2_app_kit::NSWorkspace;
-    let ws = NSWorkspace::sharedWorkspace();
-    ws.frontmostApplication()?.localizedName().map(|n| n.to_string())
+pub fn users_front() -> Option<String> {
+    let app = match front_now() {
+        Some(pid) => running(pid),
+        None => objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication(),
+    };
+    app?.localizedName().map(|n| n.to_string())
+}
+
+/// Put a running app back in front, by its process.
+#[cfg(target_os = "macos")]
+pub fn give_front(pid: i32) -> bool {
+    // Asked of this very process it waits for its main thread, so never from there.
+    let main = pid == std::process::id() as i32 && objc2::MainThreadMarker::new().is_some();
+    if !main && crate::ax::bring_front(pid) {
+        return true;
+    }
+    running(pid).is_some_and(|a| a.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty()))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn front() -> Option<String> {
+pub fn give_front(_: i32) -> bool {
+    false
+}
+
+/// The process and name of a running app with a Dock icon, by its name.
+#[cfg(target_os = "macos")]
+pub fn running_named(name: &str) -> Option<(i32, String)> {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+    let apps = NSWorkspace::sharedWorkspace().runningApplications();
+    let mut like = None;
+    for app in apps.iter().filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular) {
+        let Some(n) = app.localizedName().map(|n| n.to_string()) else { continue };
+        // (The bindings leave this property out.)
+        let pid: i32 = unsafe { objc2::msg_send![&*app, processIdentifier] };
+        if n.eq_ignore_ascii_case(name) {
+            return Some((pid, n));
+        }
+        if like.is_none() && same_app(&n, name) {
+            like = Some((pid, n));
+        }
+    }
+    like
+}
+
+/// The app web pages open in.
+#[cfg(target_os = "macos")]
+pub fn default_browser() -> Option<String> {
+    use objc2_foundation::{NSString, NSURL};
+    let url = NSURL::URLWithString(&NSString::from_str("https://example.com"))?;
+    let app = objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
+    let path = app.path()?.to_string();
+    Some(std::path::Path::new(&path).file_stem()?.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn default_browser() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn running_named(_: &str) -> Option<(i32, String)> {
+    None
+}
+
+/// The process in front at this moment, asked of the window system.
+/// `NSWorkspace` answers from memory, which it only refreshes when the main
+/// loop gets round to it: asked on the agent's thread it still named the
+/// agent's app a second after the user had clicked into another, and what
+/// was typed then went into theirs.
+#[cfg(target_os = "macos")]
+fn front_now() -> Option<i32> {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+    type FrontProcess = unsafe extern "C" fn(*mut [u32; 2]) -> i16;
+    type ProcessPid = unsafe extern "C" fn(*const [u32; 2], *mut i32) -> i32;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {}
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const EVERYWHERE: *mut c_void = -2 as c_int as isize as *mut c_void; // RTLD_DEFAULT
+    // Old calls, so looked up when the app runs: without them it falls back.
+    static CALLS: OnceLock<Option<(FrontProcess, ProcessPid)>> = OnceLock::new();
+    let (front, pid_of) = (*CALLS.get_or_init(|| {
+        // SAFETY: both have had these signatures since Mac OS X 10.0.
+        unsafe {
+            let (a, b) = (dlsym(EVERYWHERE, c"GetFrontProcess".as_ptr()), dlsym(EVERYWHERE, c"GetProcessPID".as_ptr()));
+            (!a.is_null() && !b.is_null())
+                .then(|| (std::mem::transmute::<*mut c_void, FrontProcess>(a), std::mem::transmute::<*mut c_void, ProcessPid>(b)))
+        }
+    }))?;
+    let (mut psn, mut pid) = ([0u32; 2], 0i32);
+    // SAFETY: both pointers are to locals of the right size.
+    let ok = unsafe { front(&mut psn) == 0 && pid_of(&psn, &mut pid) == 0 };
+    (ok && pid > 0).then_some(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn users_front() -> Option<String> {
     None
 }
 
 /// The process ID of the app in front, if it can be told.
 #[cfg(target_os = "macos")]
-pub fn front_pid() -> Option<i32> {
+pub fn users_front_pid() -> Option<i32> {
     use objc2_app_kit::NSWorkspace;
+    if let Some(pid) = front_now() {
+        return Some(pid);
+    }
     let ws = NSWorkspace::sharedWorkspace();
     let app = ws.frontmostApplication()?;
     // (The bindings leave this property out.)
     let pid: i32 = unsafe { objc2::msg_send![&*app, processIdentifier] };
     Some(pid).filter(|pid| *pid > 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn users_front_pid() -> Option<i32> {
+    None
 }
 
 /// The class (or name) of the focused window, when it can be told:
@@ -637,4 +756,15 @@ mod tests {
         assert!(!same_app("Brave Browser", "Bra"));
         assert!(!same_app("", "Safari"));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_in_front_is_asked_of_the_window_system() {
+        // Without a desktop (a build server) there is no app in front.
+        if let Some(pid) = front_now() {
+            assert_eq!(front_pid(), Some(pid));
+            assert!(front().is_some_and(|name| !name.is_empty()));
+        }
+    }
+
 }

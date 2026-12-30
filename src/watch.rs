@@ -214,14 +214,16 @@ fn run(shared: Arc<Shared>) {
         // Until the agent has used the mouse/keyboard in this task, the
         // pointer is the user's (they just clicked Send): not a takeover.
         // (The demo moves its own cursor: leave it alone.)
-        if running && !acted && !demo {
+        // With a pointer of its own, the mouse is the user's all the time.
+        let beside = shared.own_cursor();
+        if running && !acted && !demo && !beside {
             shared.set_agent_pos(mouse.coords.0, mouse.coords.1);
         }
         // In a live call the user is at the computer and talking to the
         // model: their mouse is theirs to use between its actions (they say
         // "stop" to stop it), so moving it is not a takeover.
         let live = shared.live.load(Ordering::SeqCst);
-        if running && acted && !busy && !settling && !demo && !live && !shared.takeover.load(Ordering::SeqCst) {
+        if running && acted && !busy && !settling && !demo && !live && !beside && !shared.takeover.load(Ordering::SeqCst) {
             let status = shared.status();
             let yielding = matches!(status, Status::Paused | Status::Review(_));
             let (ax, ay) = shared.agent_pos();
@@ -233,7 +235,7 @@ fn run(shared: Arc<Shared>) {
                 shared.set_status(Status::Paused);
             }
         }
-        if settling {
+        if settling && !beside {
             // Our own motion: keep the reference point in sync.
             shared.set_agent_pos(mouse.coords.0, mouse.coords.1);
         }

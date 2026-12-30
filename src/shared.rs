@@ -320,6 +320,21 @@ impl Shared {
         self.last_task_end.lock().is_some_and(|t| t.elapsed().as_secs_f32() < secs)
     }
 
+    /// Whether the agent leaves the mouse to the user (see `beside`). A live
+    /// call has its own manners for the mouse.
+    pub fn own_cursor(&self) -> bool {
+        cfg!(target_os = "macos") && !self.live.load(Ordering::SeqCst) && self.config.read().behavior.own_cursor
+    }
+
+    /// Work in a window behind the user's. Not while the phone is steering:
+    /// it shows and taps the whole screen.
+    pub fn behind_windows(&self) -> bool {
+        self.own_cursor()
+            && self.config.read().behavior.behind_windows
+            && !crate::phone::connected()
+            && crate::behind::supported()
+    }
+
     pub fn set_agent_pos(&self, x: i32, y: i32) {
         self.agent_x.store(x, Ordering::SeqCst);
         self.agent_y.store(y, Ordering::SeqCst);

@@ -481,6 +481,9 @@ pub fn check(p: &Planned) -> Verdict {
             log::info!("guard: \u{201c}{t}\u{201d} sends, deletes or pays: confirm first");
             return Verdict::Confirm(format!("Click \u{201c}{t}\u{201d}"));
         }
+        Action::Menu { path } if !p.sensitive && path.last().is_some_and(|t| risky_click(t)) => {
+            return Verdict::Confirm(format!("Choose \u{201c}{}\u{201d}", path.join(" > ")));
+        }
         Action::OpenUrl { url, .. } => {
             let l = url.trim().to_lowercase();
             if l.starts_with("file:") || l.starts_with("javascript:") {

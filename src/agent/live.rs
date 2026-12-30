@@ -4,7 +4,7 @@
 //! and safety checks) as the turn-based agent. Audio and frames stay in
 //! memory and are never stored.
 
-use super::{After, Agent};
+use super::{middle_of, After, Agent};
 use crate::config::{CoordinateSpace, RealtimeProvider};
 use crate::control::Controller;
 use crate::realtime::player::Player;
@@ -1436,9 +1436,8 @@ impl super::Agent {
         if self.board_click(Some(target)).is_some() {
             return None;
         }
-        let (w, h) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let found = crate::ax::named_on_screen(at);
-        let marks = crate::ax::pick_landmarks(&found, (sx as f64, sy as f64), target, (w as f64, h as f64))
+        let marks = crate::ax::pick_landmarks(&found, (sx as f64, sy as f64), target, self.display())
             .into_iter()
             .map(|e| {
                 let (cx, cy) = e.center();
@@ -1497,7 +1496,7 @@ impl super::Agent {
         let jpeg = self.feed.latest().map(|f| f.jpeg);
         if let (Some(cfg), Some(jpeg)) = (cfg, jpeg) {
             let display = self.display();
-            let middle = (display.0 / 2.0, display.1 / 2.0);
+            let middle = middle_of(display);
             if let Some(d @ crate::decider::Decision::Found(_)) =
                 crate::decider::choose(&cfg, request, target, middle, None, &[], Some(jpeg.as_slice()))
                 && let crate::ax::Check::Moved { to, .. } | crate::ax::Check::Hit(to) =
@@ -1539,7 +1538,7 @@ impl super::Agent {
             return None;
         }
         let display = self.display();
-        let middle = (display.0 / 2.0, display.1 / 2.0);
+        let middle = middle_of(display);
         let here: Vec<_> = crate::ax::labelled_near(middle, 0.0, target)
             .into_iter()
             .filter(|e| crate::ax::on_display(e, display))
