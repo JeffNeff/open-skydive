@@ -208,7 +208,13 @@ fn rms(s: &[f32]) -> f32 {
 
 /// A phrase on its way to the agent: recorded audio (server engine) or text
 /// already recognised live (on-device engine).
-enum Phrase {
+struct Phrase {
+    what: Heard,
+    /// The agent's own voice was audible during it, so it may be an echo.
+    over_agent: bool,
+}
+
+enum Heard {
     Audio(Vec<f32>, u32),
     Text(String),
 }
@@ -217,6 +223,7 @@ enum Phrase {
 struct Finishing {
     stream: system::Stream,
     since: std::time::Instant,
+    over_agent: bool,
 }
 
 fn segmenter(
@@ -256,6 +263,8 @@ fn segmenter(
     let mut stream: Option<(system::Stream, usize, std::time::Instant)> = None;
     let mut finishing: Vec<Finishing> = Vec::new();
     let mut last_partial = String::new();
+    // The agent's voice was audible during the phrase being recorded.
+    let mut over_agent = false;
 
     // Our own copy of the audio. The microphone callback only appends to
     // `buf.samples`; we take what it wrote each tick, so it never waits on us.
@@ -352,6 +361,9 @@ fn segmenter(
         }
 
         let voiced = last_voice.is_some_and(|v| v > seg_start);
+        // Known now, not once the text is ready: by then the agent may have
+        // finished, or be saying something else.
+        over_agent |= voiced && crate::speech::audible();
 
         // Feed the live recogniser and watch what it hears.
         if let Some(rec) = &recognizer
@@ -411,7 +423,11 @@ fn segmenter(
             (Some(f), Some(l)) if f >= seg_start && l > f => l - f,
             _ => usize::MAX,
         };
-        let quick = working && voiced && spoken <= quick_len && silence >= quick_pause;
+        // "stop" acts at once. Any other short start of a sentence ("So", "I
+        // want") waits for the rest of it: cut off here, it would reach the
+        // agent as a message of its own.
+        let command = recognizer.is_none() || crate::intent::command_now(&shared, &last_partial).is_some();
+        let quick = working && voiced && spoken <= quick_len && silence >= quick_pause && command;
         // Mid-phrase: the agent waits for this before calling a task done.
         shared.user_speaking.store(recording && voiced && silence < pause, Ordering::SeqCst);
         let cut = if !recording {
@@ -428,9 +444,9 @@ fn segmenter(
                         st.end();
                         // Counted as in flight until its text is sent.
                         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
-                        finishing.push(Finishing { stream: st, since: std::time::Instant::now() });
+                        finishing.push(Finishing { stream: st, since: std::time::Instant::now(), over_agent });
                     }
-                    None if recognizer.is_none() => send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32)),
+                    None if recognizer.is_none() => send(Phrase { what: Heard::Audio(audio[seg_start..len].to_vec(), rate as u32), over_agent }),
                     None => {}
                 }
             }
@@ -439,6 +455,7 @@ fn segmenter(
             set_partial("");
             seg_start = len;
             first_voice = None;
+            over_agent = false;
             shared.user_speaking.store(false, Ordering::SeqCst);
         }
 
@@ -458,9 +475,9 @@ fn segmenter(
             };
             match text {
                 Some(t) => {
-                    finishing.remove(i);
+                    let over_agent = finishing.remove(i).over_agent;
                     // Already counted when the stream ended.
-                    if out.send(Phrase::Text(t)).is_err() {
+                    if out.send(Phrase { what: Heard::Text(t), over_agent }).is_err() {
                         shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
@@ -554,9 +571,10 @@ fn transcriber(
     }
     for phrase in rx.iter() {
         let _done = InFlight(&shared);
-        let result = match phrase {
-            Phrase::Text(t) => Ok(t),
-            Phrase::Audio(seg, rate) => match cfg.engine {
+        let over_agent = phrase.over_agent;
+        let result = match phrase.what {
+            Heard::Text(t) => Ok(t),
+            Heard::Audio(seg, rate) => match cfg.engine {
                 SpeechEngine::System => system::transcribe(&seg, rate, cfg.language.as_deref()),
                 SpeechEngine::Api => transcribe(&http, &cfg, &seg, rate),
             },
@@ -571,21 +589,16 @@ fn transcriber(
                 if t.is_empty() || HALLUCINATIONS.contains(&t.to_lowercase().as_str()) {
                     continue;
                 }
-                // Right after the user cut the agent off, the phrase starts
-                // with the tail of its voice: keep only the user's part.
+                // On speakers the microphone hears the agent too: keep only
+                // the user's part, if there is any.
                 let barged = crate::speech::barged_in_within(Duration::from_secs(6));
-                let t = if barged {
-                    let rest = crate::speech::strip_echo_prefix(&t);
-                    if rest.is_empty() {
+                let t = match over_agent.then(|| crate::speech::own_words(&t)) {
+                    Some(None) => {
+                        log::debug!("ignored echo: {t}");
                         continue;
                     }
-                    rest
-                } else if crate::speech::is_echo(&t) {
-                    // The microphone hearing the agent's own voice.
-                    log::debug!("ignored echo: {t}");
-                    continue;
-                } else {
-                    t
+                    Some(Some(mine)) => mine,
+                    None => t,
                 };
                 // The user talked over the agent: stop speaking. A bare
                 // "stop"/"wait" only meant "be quiet": don't send it on.

@@ -159,18 +159,20 @@ pub fn classify(text: &str, reviewing: bool, paused: bool) -> Option<Intent> {
     None
 }
 
+/// What `text` means as a control command at this moment, if it is one.
+pub fn command_now(shared: &Shared, text: &str) -> Option<Intent> {
+    if !shared.running.load(Ordering::SeqCst) && !shared.chatting.load(Ordering::SeqCst) {
+        return None;
+    }
+    let status = shared.status();
+    classify(text, matches!(status, Status::Review(_)), matches!(status, Status::Paused))
+}
+
 /// Act on `text` if it is a control command for the current task or reply.
 /// Returns true when it was handled (and must not be sent to the model).
 pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
     let running = shared.running.load(Ordering::SeqCst);
-    let chatting = shared.chatting.load(Ordering::SeqCst);
-    if !running && !chatting {
-        return false;
-    }
-    let status = shared.status();
-    let reviewing = matches!(status, Status::Review(_));
-    let paused = matches!(status, Status::Paused);
-    let Some(intent) = classify(text, reviewing, paused) else { return false };
+    let Some(intent) = command_now(shared, text) else { return false };
     log::info!("command {intent:?} from {text:?}");
     crate::speech::stop();
     match intent {
@@ -206,6 +208,18 @@ pub fn handle(shared: &Shared, agent: &Sender<AgentCmd>, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_of_a_sentence_is_not_a_command() {
+        let shared = Shared::new(crate::config::Config::default());
+        shared.running.store(true, Ordering::SeqCst);
+        for s in ["So", "Okay so", "When", "Open", "I want", "Yeah", ""] {
+            assert_eq!(command_now(&shared, s), None, "{s}");
+        }
+        assert_eq!(command_now(&shared, "stop"), Some(Intent::Stop));
+        shared.running.store(false, Ordering::SeqCst);
+        assert_eq!(command_now(&shared, "stop"), None);
+    }
 
     #[test]
     fn natural_stops() {

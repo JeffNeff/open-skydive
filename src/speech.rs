@@ -2,7 +2,7 @@
 //! `espeak`/`spd-say`, Windows SAPI).
 //!
 //! `speak` cuts off whatever is playing; `queue` appends, so a streamed chat
-//! reply can start speaking at its first sentence. `is_echo` lets the voice
+//! reply can start speaking at its first sentence. `own_words` lets the voice
 //! input drop phrases that are only the microphone hearing the speakers.
 
 use crate::config::{SpeechEngine, VoiceConfig};
@@ -53,8 +53,10 @@ struct State {
     child: Option<Child>,
     playing_file: Option<PathBuf>,
     queue: VecDeque<Item>,
-    /// Everything said recently, for echo detection.
-    recent: String,
+    /// What was said lately, oldest first, for echo detection. It outlives
+    /// the reply: an echo is often heard, or its text ready, only once the
+    /// next reply has begun.
+    said: VecDeque<String>,
     /// When the last utterance was started or seen still playing.
     last_active: Option<Instant>,
     worker: bool,
@@ -66,7 +68,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     child: None,
     playing_file: None,
     queue: VecDeque::new(),
-    recent: String::new(),
+    said: VecDeque::new(),
     last_active: None,
     worker: false,
     epoch: 0,
@@ -90,14 +92,14 @@ fn report_failure(e: &str) {
     }
 }
 
-/// How long after speech ends a heard phrase may still be its echo (the
-/// segmenter needs a pause before it emits a phrase).
-const ECHO_TAIL: Duration = Duration::from_millis(2500);
+/// How long after speech ends its sound may still reach the microphone.
+const ECHO_TAIL: Duration = Duration::from_millis(500);
+/// How much of what was said is kept for echo detection, in characters.
+const SAID_KEEP: usize = 3000;
 
 /// Speak `text` now, cutting off anything playing or queued.
 pub fn speak(text: &str, settings: &Settings) {
     stop();
-    STATE.lock().recent.clear();
     queue(text, settings);
 }
 
@@ -124,7 +126,7 @@ pub fn queue(text: &str, settings: &Settings) {
         None => Item::Text(text.to_string(), settings.voice.clone().or_else(best_voice)),
     };
     let mut st = STATE.lock();
-    remember(&mut st.recent, text);
+    remember(&mut st.said, text);
     st.queue.push_back(item);
     st.last_active = Some(Instant::now());
     if !st.worker {
@@ -148,12 +150,16 @@ pub fn stop() {
     }
 }
 
-fn remember(recent: &mut String, text: &str) {
-    if recent.len() > 4000 {
-        recent.clear();
+fn remember(said: &mut VecDeque<String>, text: &str) {
+    said.push_back(text.to_string());
+    while said.len() > 1 && said.iter().map(String::len).sum::<usize>() > SAID_KEEP {
+        said.pop_front();
     }
-    recent.push(' ');
-    recent.push_str(text);
+}
+
+/// What was said lately, as one text.
+fn said_lately() -> String {
+    STATE.lock().said.iter().map(String::as_str).collect::<Vec<_>>().join(" ")
 }
 
 static LIVE_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -198,7 +204,7 @@ pub fn take_live_barge() -> bool {
 
 /// Words the live model is saying, so its echo is not mistaken for the user.
 pub fn note_live_said(text: &str) {
-    remember(&mut STATE.lock().recent, text);
+    remember(&mut STATE.lock().said, text);
 }
 
 /// True while something is playing or queued.
@@ -427,8 +433,13 @@ pub fn interruption(heard: &str) -> Option<String> {
 /// Like [`interruption`], needing `min_novel` new words unless one of them
 /// is a stop word.
 pub fn interruption_with(heard: &str, min_novel: usize) -> Option<String> {
-    let said: HashSet<String> = spoken_words(&STATE.lock().recent).into_iter().collect();
-    let novel: Vec<String> = spoken_words(heard).into_iter().filter(|w| !sounds_said(w, &said)).collect();
+    interruption_in(heard, &said_lately(), min_novel)
+}
+
+fn interruption_in(heard: &str, said: &str, min_novel: usize) -> Option<String> {
+    let mine = own_words_in(heard, said)?;
+    let said: HashSet<String> = spoken_words(said).into_iter().collect();
+    let novel: Vec<String> = spoken_words(&mine).into_iter().filter(|w| !sounds_said(w, &said)).collect();
     let command = novel.iter().any(|w| BARGE_WORDS.contains(&w.as_str()));
     (command || novel.len() >= min_novel.max(1)).then(|| novel.join(" "))
 }
@@ -442,32 +453,85 @@ pub fn barged_in_within(d: Duration) -> bool {
     BARGED.lock().is_some_and(|t| t.elapsed() < d)
 }
 
-/// After a barge-in the phrase starts with the tail of the agent's own
-/// voice: drop leading words it said.
-pub fn strip_echo_prefix(heard: &str) -> String {
-    let said: HashSet<String> = words(&STATE.lock().recent).into_iter().collect();
-    let parts: Vec<&str> = heard.split_whitespace().collect();
-    let clean = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_lowercase();
-    let start = parts
-        .iter()
-        .position(|w| {
-            let c = clean(w);
-            !c.is_empty() && (!said.contains(&c) || BARGE_WORDS.contains(&c.as_str()))
-        })
-        .unwrap_or(parts.len());
-    parts[start..].join(" ")
+/// Whether the agent's voice can be in what the microphone hears now.
+pub fn audible() -> bool {
+    is_speaking() || STATE.lock().last_active.is_some_and(|t| t.elapsed() < ECHO_TAIL)
 }
 
-/// Whether a phrase the microphone heard is just the agent's own voice.
-pub fn is_echo(heard: &str) -> bool {
-    let st = STATE.lock();
-    let active = st.child.is_some()
-        || !st.queue.is_empty()
-        || st.last_active.is_some_and(|t| t.elapsed() < ECHO_TAIL);
-    if !active || st.recent.is_empty() {
-        return false;
+/// The user's own part of a phrase that was heard while the agent's voice was
+/// audible: all of it, what follows the agent's words, or `None` when the
+/// microphone only heard the agent.
+pub fn own_words(heard: &str) -> Option<String> {
+    own_words_in(heard, &said_lately())
+}
+
+fn own_words_in(heard: &str, said: &str) -> Option<String> {
+    let parts: Vec<&str> = heard.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).collect();
+    if parts.is_empty() {
+        return None;
     }
-    echo_of(heard, &st.recent)
+    let text = squash(said);
+    if text.is_empty() {
+        return Some(heard.trim().to_string());
+    }
+    let spoken: HashSet<String> = spoken_words(said).into_iter().collect();
+    // Where each word of the phrase ends once it is run together.
+    let mut run: Vec<char> = Vec::new();
+    let ends: Vec<usize> = parts
+        .iter()
+        .map(|w| {
+            run.extend(squash(w));
+            run.len()
+        })
+        .collect();
+    let off = excerpt_distances(&run, &text);
+    // The longest beginning that is the agent talking. Its last word must be
+    // the agent's too, so that a "stop" at the end stays the user's.
+    let echo = (1..=parts.len())
+        .rev()
+        .find(|&n| {
+            let len = ends[n - 1];
+            let last = squash(parts[n - 1]);
+            let last_said = spoken_words(parts[n - 1]).iter().all(|w| sounds_said(w, &spoken))
+                || (last.len() >= 2 && text.windows(last.len()).any(|t| t == last.as_slice()));
+            // One or two words are too little to tell whose they are when the
+            // user goes on: "do you ..." is theirs, not a "to do. You ..." of ours.
+            (n > 2 || n == parts.len()) && last_said && off[len] * 5 <= len
+        })
+        .unwrap_or(0);
+    let rest = parts[echo..].join(" ");
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Letters and digits only, contractions spelled out and small numbers as
+/// digits: "three-day" and "3-Day", "music box" and "MusicBox" are the same.
+fn squash(s: &str) -> Vec<char> {
+    const NUMBERS: [&str; 11] =
+        ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+    spoken_words(s)
+        .into_iter()
+        .map(|w| NUMBERS.iter().position(|n| *n == w).map_or(w, |n| n.to_string()))
+        .collect::<String>()
+        .chars()
+        .collect()
+}
+
+/// For every beginning of `heard`, how many letters must change for it to be
+/// a passage of `text` (Sellers' approximate search).
+fn excerpt_distances(heard: &[char], text: &[char]) -> Vec<usize> {
+    let mut row = vec![0usize; text.len() + 1];
+    let mut best = vec![0usize];
+    for (i, h) in heard.iter().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, t) in text.iter().enumerate() {
+            let change = before + usize::from(h != t);
+            before = row[j + 1];
+            row[j + 1] = change.min(before + 1).min(row[j] + 1);
+        }
+        best.push(row.iter().copied().min().unwrap_or(i + 1));
+    }
+    best
 }
 
 /// Words as heard aloud: contractions spelled out ("i've" -> "i have"), so
@@ -517,23 +581,6 @@ fn words(s: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(|w| w.to_lowercase())
         .collect()
-}
-
-/// Most of the heard words appear in what was said.
-fn echo_of(heard: &str, said: &str) -> bool {
-    let heard = words(heard);
-    if heard.is_empty() {
-        return false;
-    }
-    let said: HashSet<String> = words(said).into_iter().collect();
-    let hits = heard.iter().filter(|w| said.contains(*w)).count();
-    // One- or two-word commands ("stop", "wait") need every word said by the
-    // agent to count as echo; longer phrases need most of them.
-    if heard.len() <= 2 {
-        hits == heard.len()
-    } else {
-        hits as f32 / heard.len() as f32 >= 0.6
-    }
 }
 
 /// Text fit to read aloud: markdown marks, code blocks, links and tables
@@ -754,10 +801,69 @@ mod tests {
     #[test]
     fn echo_detection() {
         let said = "You're looking at a Rust project open in Visual Studio Code.";
-        assert!(echo_of("looking at a rust project", said));
-        assert!(!echo_of("stop", said));
-        assert!(!echo_of("open safari and search for flights", said));
-        assert!(echo_of("visual studio code", said));
+        let own = |heard: &str| own_words_in(heard, said);
+        assert_eq!(own("looking at a rust project"), None);
+        assert_eq!(own("visual studio code"), None);
+        assert_eq!(own("stop").as_deref(), Some("stop"));
+        assert_eq!(own("open safari and search for flights").as_deref(), Some("open safari and search for flights"));
+        // Their words after the agent's are kept, whatever they are.
+        assert_eq!(own("Rust project open in Visual Studio Code stop").as_deref(), Some("stop"));
+        assert_eq!(own("Visual Studio Code. Close it please").as_deref(), Some("Close it please"));
+        assert_eq!(own_words_in("hello there", "").as_deref(), Some("hello there"));
+    }
+
+    #[test]
+    fn an_older_reply_is_still_its_own_voice() {
+        // As it went on laptop speakers: each phrase came back
+        // after the next reply had begun, was taken for the user, and the
+        // agent went on talking to itself.
+        let mut said = VecDeque::new();
+        for reply in [
+            "Hello! I can see your screen \u{2014} what would you like to do?",
+            "I see you've got a lot of tabs open \u{2014} MusicBox, Weather, and more. What can I help you with?",
+            "Still here \u{2014} your message seems cut off again. What would you like me to do?",
+            "Right \u{2014} I see the 3-Day Forecast and MusicBox tabs up there. Still no Atlas tab though.",
+            "Got it \u{2014} 3-Day Forecast and MusicBox are both open. But I still don't see a Atlas page.",
+            "Yep, both are open. Still no Atlas tab anywhere though \u{2014} want me to open it?",
+            "I see the \u{201c}Weekend trip-planner\u{201d} window in front \u{2014} is that the Atlas you mean?",
+        ] {
+            remember(&mut said, reply);
+        }
+        let said = said.iter().map(String::as_str).collect::<Vec<_>>().join(" ");
+        for echo in [
+            "Hello, I can see your",
+            "I see you've got a lot of tabs open",
+            "Still here your message seems cut off",
+            "three-day forecast, and music box",
+            "I still don't see a Atlas page",
+            "Got it three-day forecast and music box",
+            "Yep, both are open. Still no",
+            "I see the Weekend trip planner window in front. Is that the Atlas",
+        ] {
+            assert_eq!(own_words_in(echo, &said), None, "{echo}");
+            assert_eq!(interruption_in(echo, &said, 2), None, "{echo}");
+        }
+        for user in [
+            "Let me get it for you",
+            "It's here do you see it?",
+            "It's right here",
+            "Do you see the calendar?",
+            "Close that tab and open my email",
+            "Stop",
+        ] {
+            assert_eq!(own_words_in(user, &said).as_deref(), Some(user));
+        }
+        assert!(interruption_in("I see you've got a lot of tabs open no stop", &said, 2).is_some());
+    }
+
+    #[test]
+    fn what_was_said_is_kept_but_not_forever() {
+        let mut said = VecDeque::new();
+        for i in 0..200 {
+            remember(&mut said, &format!("This is reply number {i}, long enough to count."));
+        }
+        assert!(said.iter().map(String::len).sum::<usize>() <= SAID_KEEP);
+        assert!(said.back().unwrap().contains("number 199"));
     }
 
     #[test]
