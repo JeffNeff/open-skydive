@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -210,7 +210,11 @@ struct Entry {
     status: ServerStatus,
     client: Option<Arc<Client>>,
     tools: Vec<McpTool>,
+    tried: Instant,
 }
+
+/// How long a server that failed to connect is left alone before the next try.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
 
 pub struct Hub {
     servers: Mutex<HashMap<String, Entry>>,
@@ -223,8 +227,8 @@ impl Hub {
         HUB.get_or_init(|| Hub { servers: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) })
     }
 
-    /// Bring connections in line with the config. Returns at once; servers
-    /// connect in the background.
+    /// Bring connections in line with the config, and try servers that failed
+    /// again. Returns at once; servers connect in the background.
     pub fn sync(&'static self, servers: &[McpServerConfig]) {
         let wanted: Vec<&McpServerConfig> =
             servers.iter().filter(|s| s.enabled && !s.name.trim().is_empty()).collect();
@@ -232,13 +236,21 @@ impl Hub {
         let mut map = self.servers.lock();
         map.retain(|name, _| names.contains(name.as_str()));
         for cfg in wanted {
-            if map.get(&cfg.name).is_some_and(|e| e.cfg == *cfg) {
+            let failed = |e: &Entry| matches!(e.status, ServerStatus::Error(_)) && e.tried.elapsed() > RETRY_AFTER;
+            if map.get(&cfg.name).is_some_and(|e| e.cfg == *cfg && !failed(e)) {
                 continue;
             }
             let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             map.insert(
                 cfg.name.clone(),
-                Entry { cfg: cfg.clone(), generation, status: ServerStatus::Connecting, client: None, tools: Vec::new() },
+                Entry {
+                    cfg: cfg.clone(),
+                    generation,
+                    status: ServerStatus::Connecting,
+                    client: None,
+                    tools: Vec::new(),
+                    tried: Instant::now(),
+                },
             );
             let cfg = cfg.clone();
             let _ = std::thread::Builder::new().name(format!("mcp-{}", cfg.name)).spawn(move || {
@@ -258,6 +270,7 @@ impl Hub {
                     Err(err) => {
                         log::warn!("mcp {}: {err:#}", cfg.name);
                         e.status = ServerStatus::Error(format!("{err:#}"));
+                        e.tried = Instant::now();
                     }
                 }
             });
@@ -315,6 +328,20 @@ impl Hub {
         }
     }
 
+    /// Start a server that ended again, for the call that found it gone.
+    fn reconnect(&self, name: &str) -> Result<Arc<Client>> {
+        let Some(cfg) = self.servers.lock().get(name).map(|e| e.cfg.clone()) else { bail!("{name} was removed") };
+        log::info!("mcp {name}: it had ended; connecting again");
+        let (client, tools) = connect(&cfg).with_context(|| format!("connecting to {name} again"))?;
+        let client = Arc::new(client);
+        if let Some(e) = self.servers.lock().get_mut(name).filter(|e| e.cfg == cfg) {
+            e.status = ServerStatus::Ready { tools: tools.len() };
+            e.client = Some(client.clone());
+            e.tools = tools;
+        }
+        Ok(client)
+    }
+
     pub fn call(&self, exposed: &str, args: &Value) -> Result<String> {
         let (client, tool) = {
             let map = self.servers.lock();
@@ -326,6 +353,9 @@ impl Hub {
                 _ => bail!("no connected tool named {exposed}"),
             }
         };
+        // A server reached over ssh is gone after the Mac slept. Calls that were
+        // under way then are not repeated: they may have been carried out.
+        let client = if client.ended() { self.reconnect(&tool.server)? } else { client };
         let args = if args.is_object() { args.clone() } else { json!({}) };
         let result =
             client.request("tools/call", json!({"name": tool.name, "arguments": args}), CALL_TIMEOUT)?;
@@ -509,6 +539,11 @@ enum Client {
 }
 
 impl Client {
+    /// Whether the server's process is gone.
+    fn ended(&self) -> bool {
+        matches!(self, Client::Stdio(c) if c.ended.load(Ordering::SeqCst))
+    }
+
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         match self {
             Client::Stdio(c) => c.request(method, params, timeout),
@@ -541,6 +576,7 @@ struct StdioConn {
     waiters: Waiters,
     next_id: AtomicU64,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    ended: Arc<AtomicBool>,
 }
 
 impl StdioConn {
@@ -575,6 +611,8 @@ impl StdioConn {
                 }
             });
         }
+        let ended = Arc::new(AtomicBool::new(false));
+        let reader_ended = ended.clone();
         let reader_waiters = waiters.clone();
         let reply_stdin = stdin.clone();
         std::thread::spawn(move || {
@@ -586,9 +624,10 @@ impl StdioConn {
                     let _ = s.flush();
                 }
             }
+            reader_ended.store(true, Ordering::SeqCst);
             reader_waiters.lock().clear(); // wakes waiters with an error
         });
-        Ok(Self { child: Mutex::new(child), stdin, waiters, next_id: AtomicU64::new(1), stderr })
+        Ok(Self { child: Mutex::new(child), stdin, waiters, next_id: AtomicU64::new(1), stderr, ended })
     }
 
     fn send(&self, msg: &Value) -> Result<()> {
@@ -602,6 +641,11 @@ impl StdioConn {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = bounded(1);
         self.waiters.lock().insert(id, tx);
+        // Nobody wakes a waiter that joined after the end.
+        if self.ended.load(Ordering::SeqCst) {
+            self.waiters.lock().remove(&id);
+            bail!("the server exited{}", self.stderr_tail());
+        }
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         match rx.recv_timeout(timeout) {
             Ok(msg) => rpc_result(msg),
@@ -889,6 +933,52 @@ mod tests {
         let r = json!({"content": [{"type": "text", "text": "hello"}, {"type": "image", "mimeType": "image/png"}]});
         assert_eq!(render_result(&r), "hello\n[image image/png]");
         assert_eq!(render_result(&json!({"content": []})), "(no output)");
+    }
+
+    /// A server that ends after each call is started again for the next one,
+    /// and one that couldn't start is tried again.
+    #[test]
+    fn a_server_that_ended_is_started_again() {
+        if resolve("python3", &child_path()).is_none() {
+            return;
+        }
+        let script = r#"
+import json, os, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    r = {"tools": [{"name": "pid"}]} if m["method"] == "tools/list" else {"content": [{"type": "text", "text": str(os.getpid())}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+    if m["method"] == "tools/call": break
+"#;
+        let cfg = McpServerConfig {
+            name: "short".into(),
+            command: Some("python3".into()),
+            args: vec!["-I".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let hub: &'static Hub =
+            Box::leak(Box::new(Hub { servers: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) }));
+        let missing = McpServerConfig { command: Some("/nowhere/at-all".into()), ..cfg.clone() };
+        hub.sync(&[missing.clone()]);
+        hub.wait_ready(Duration::from_secs(10));
+        assert!(matches!(hub.status("short"), Some(ServerStatus::Error(_))));
+        hub.sync(&[missing.clone()]);
+        assert!(matches!(hub.status("short"), Some(ServerStatus::Error(_))), "not again at once");
+        hub.servers.lock().get_mut("short").unwrap().tried -= RETRY_AFTER * 2;
+        hub.sync(&[missing]);
+        assert_eq!(hub.status("short"), Some(ServerStatus::Connecting));
+
+        hub.sync(&[cfg]);
+        hub.wait_ready(Duration::from_secs(10));
+        let first = hub.call("short__pid", &json!({})).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !hub.servers.lock()["short"].client.as_ref().unwrap().ended() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = hub.call("short__pid", &json!({})).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(hub.status("short"), Some(ServerStatus::Ready { tools: 1 }));
     }
 
     /// End to end against a tiny stdio server written in Python.
